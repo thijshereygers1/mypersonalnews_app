@@ -8,7 +8,7 @@ services:
       - /DATA/AppData/daily-newsletter:/data
     environment:
       ADMIN_USERNAME: admin
-      ADMIN_PASSWORD: ""
+      ADMIN_PASSWORD: admin
       GEMINI_API_KEY: ""
     x-casaos:
       ports:

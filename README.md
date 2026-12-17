@@ -62,7 +62,7 @@ This file uses literal image, port, and volume values because CasaOS's Compose i
 1. Open **App Store → Custom Install** (the wording may vary by CasaOS version) and import the URL above. The template uses image tag `2026-12-17-beta1`; change the tag in CasaOS to select another published version.
 2. Add a TCP port mapping: host `8080` to container `8080`. Choose a different unused host port if needed, and set the dashboard web UI port to that host port.
 3. Add a volume mapping: host `/DATA/AppData/daily-newsletter` to container `/data`. Ensure the host directory is writable by the container; this is where the database persists.
-4. Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in the environment variables before installing. Choose a long, unique password; the admin portal remains disabled until one is set. Optionally set `GEMINI_API_KEY`, or enter the key later in the admin portal. Do not use the example password from `.env.example`.
+4. The CasaOS template defaults to `ADMIN_USERNAME=admin` and `ADMIN_PASSWORD=admin`. Change the password to a long, unique value before installing, especially if the app will be reachable by other devices. Optionally set `GEMINI_API_KEY`, or enter the key later in the admin portal.
 5. Install the app and open it from the dashboard, or browse to `http://<casaos-host-ip>:8080/` (using your chosen host port). Continue with [first-time setup](#first-time-setup).
 
 The first GHCR package is private by default. After its first publish, make it public from the package's settings in GitHub if CasaOS should pull without registry credentials. For Docker Compose users who want CasaOS-managed storage, set `DATA_DIR=/DATA/AppData/daily-newsletter` in `.env` before starting Compose.

@@ -80,6 +80,26 @@ class NewsletterTests(unittest.TestCase):
                 services.generate()
         self.assertIn("Keep", self.client.get("/").text)
 
+    def test_generation_reports_actionable_feed_errors(self):
+        with self.assertRaisesRegex(services.GenerationError, "No feeds are enabled"):
+            services.generate()
+
+        self.post("/admin/feeds", {"name": "Empty feed", "url": "https://example.com/rss", "enabled": "on"})
+        with patch("app.services.fetch_feed", return_value=[]):
+            with self.assertRaisesRegex(services.GenerationError, "Empty feed"):
+                services.generate()
+
+        self.assertTrue(services.lock.acquire(blocking=False))
+        try:
+            with patch("app.services.generate", side_effect=services.GenerationError("Check feed previews.")):
+                services.run_generation()
+            self.assertEqual(services.status["message"], "Check feed previews.")
+            self.assertFalse(services.status["running"])
+        finally:
+            services.status.update(running=False, message="")
+            if services.lock.locked():
+                services.lock.release()
+
 
 if __name__ == "__main__":
     unittest.main()

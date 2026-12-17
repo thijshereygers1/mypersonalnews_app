@@ -33,6 +33,10 @@ class Digest(BaseModel):
     stories: list[Story]
 
 
+class GenerationError(ValueError):
+    """A safe, actionable error that can be shown in the admin portal."""
+
+
 def valid_url(url):
     parsed = urlparse(url)
     return parsed.scheme in ("http", "https") and bool(parsed.hostname) and not parsed.username and not parsed.password
@@ -65,16 +69,27 @@ def generate():
         raise ValueError("Configure a Gemini API key before generating.")
     with db.connect() as conn:
         feeds = [dict(row) for row in conn.execute("SELECT * FROM feeds WHERE enabled = 1")]
+    if not feeds:
+        raise GenerationError("No feeds are enabled. Add or enable an RSS/Atom feed before generating.")
     items = []
     failures = []
+    empty_feeds = []
     for feed in feeds:
         try:
-            items.extend({**item, "source": feed["name"]} for item in fetch_feed(feed["url"], int(config["articles_per_feed"])))
+            feed_items = fetch_feed(feed["url"], int(config["articles_per_feed"]))
+            if not feed_items:
+                empty_feeds.append(feed["name"])
+            items.extend({**item, "source": feed["name"]} for item in feed_items)
         except (requests.RequestException, ValueError) as exc:
             log.warning("Feed %s failed: %s", feed["name"], exc)
             failures.append(feed["name"])
     if not items:
-        raise ValueError("No articles found in enabled feeds." + (" Failed: " + ", ".join(failures) if failures else ""))
+        message = "No usable articles found in enabled feeds. Check feed previews and use feeds with recent entries and valid article links."
+        if empty_feeds:
+            message += " No usable articles: " + ", ".join(empty_feeds) + "."
+        if failures:
+            message += " Could not fetch: " + ", ".join(failures) + "."
+        raise GenerationError(message)
     indexed = [{"index": i, **item} for i, item in enumerate(items)]
     import json
     prompt = (
@@ -111,6 +126,9 @@ def generate():
 def run_generation():
     try:
         status["message"] = generate()
+    except GenerationError as exc:
+        log.warning("Edition generation could not proceed: %s", exc)
+        status["message"] = str(exc)
     except Exception:
         log.exception("Edition generation failed")
         status["message"] = "Generation failed. Check your settings, feeds and server logs."

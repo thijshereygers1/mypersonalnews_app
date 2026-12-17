@@ -2,6 +2,16 @@
 
 A self-hosted web briefing built from your RSS/Atom feeds. FastAPI serves the reader and password-protected admin portal; SQLite stores feeds, settings, editions and articles; APScheduler runs one daily job; and the official Google Gen AI SDK asks Gemini for structured, deduplicated stories. The reader has an archive and search, and the admin includes feed previews and a database browser.
 
+## Web interface
+
+The reader displays your daily edition (shown here with example stories):
+
+![Daily newsletter reader with example stories](images/reader.png)
+
+The admin portal lets you configure the newsletter and manage feeds:
+
+![Newsletter settings in the admin portal](images/admin.png)
+
 ## Releases
 
 Production-ready releases use `YYYY-MM-DD`; development releases use `YYYY-MM-DD-beta1`. The date is the release date. Keep release notes alongside each version and mark beta releases as pre-releases when publishing on GitHub.
@@ -16,30 +26,55 @@ These are draft notes for the current development version; no GitHub release or 
 
 ## Requirements
 
-Docker with Compose, a [Gemini API key](https://aistudio.google.com/apikey), and a persistent writable directory. Feed content is sent to Google for processing; review the provider's terms and avoid feeds containing sensitive information. Gemini usage may incur charges.
+An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.docker.com/engine/install/), Git, a [Gemini API key](https://aistudio.google.com/apikey), and a persistent writable directory. Feed content is sent to Google for processing; review the provider's terms and avoid feeds containing sensitive information. Gemini usage may incur charges.
 
-## Run with Docker Compose
+## Install with Docker Compose
+
+1. Clone the repository and create your configuration:
+
+   ```sh
+   git clone https://github.com/thijshereygers1/mypersonalnews_app.git
+   cd mypersonalnews_app
+   cp .env.example .env
+   chmod 600 .env
+   ```
+
+2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`) and `DATA_DIR` (host directory, default `./data`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
+3. Build and start the app from the repository directory:
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+4. Open `http://localhost:8080/` on the host, or `http://<host-ip>:8080/` from another device. Substitute your configured `PORT` if changed. Continue with [first-time setup](#first-time-setup).
+
+## Install as a custom CasaOS app
+
+Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. There is no published image: first build it locally on the CasaOS host, for example over SSH:
 
 ```sh
 git clone https://github.com/thijshereygers1/mypersonalnews_app.git
 cd mypersonalnews_app
-cp .env.example .env
-# Edit .env: set a strong ADMIN_PASSWORD and optionally GEMINI_API_KEY
-docker compose up -d --build
+docker build -t daily-newsletter:local .
 ```
 
-Visit `http://localhost:8080/` and open **Admin**. Sign in with `ADMIN_USERNAME` (default `admin`) and your password. Add and test RSS or Atom feeds, set your interests and Gemini model, then choose **Generate now**. If the key is not in `.env`, enter it in settings. A blank key field preserves the stored value; use the checkbox to clear it. An environment key takes precedence. The schedule and edition dates are UTC, and regenerating on the same UTC day replaces that day's edition.
+In the CasaOS dashboard:
 
-The database is `/data/newsletter.db` in the container, persisted to `./data` by default. Change `DATA_DIR` and `PORT` in `.env` if needed. The database browser offers search, counts, JSON export, SQLite backup, vacuum and confirmed deletion of editions before a chosen date. SQLite backups include any stored API key; JSON exports omit it. Protect backups as carefully as credentials. `/health` is available for monitoring.
+1. Open **App Store → Custom Install** (the wording may vary by CasaOS version). Set the app name to `Daily Newsletter` and the image to `daily-newsletter:local`.
+2. Add a TCP port mapping: host `8080` to container `8080`. Choose a different unused host port if needed, and set the dashboard web UI port to that host port.
+3. Add a volume mapping: host `/DATA/AppData/daily-newsletter` to container `/data`. Ensure the host directory is writable by the container; this is where the database persists.
+4. Add environment variables `ADMIN_USERNAME=admin` and `ADMIN_PASSWORD` with a long, unique password. Optionally add `GEMINI_API_KEY`, or enter the key later in the admin portal. Do not use the example password from `.env.example`.
+5. Install the app and open it from the dashboard, or browse to `http://<casaos-host-ip>:8080/` (using your chosen host port). Continue with [first-time setup](#first-time-setup).
 
-## CasaOS
+If your CasaOS version insists on pulling the image and cannot use a locally built image, use the [Docker Compose installation](#install-with-docker-compose) on the CasaOS host instead. For CasaOS-managed storage, set `DATA_DIR=/DATA/AppData/daily-newsletter` in `.env` before starting Compose. The Compose file contains CasaOS metadata, but importing it requires access to the repository as its build context.
 
-1. Install Docker, Compose and CasaOS on an amd64 or arm64 machine.
-2. Clone this repository on the CasaOS host as above, copy `.env.example` to `.env`, and set a strong password. For a CasaOS-managed path set `DATA_DIR=/DATA/AppData/daily-newsletter`.
-3. From the cloned directory run `docker compose up -d --build`. Open the host's port 8080, or add it to the CasaOS dashboard as a custom app.
-4. Alternatively use CasaOS **App Store → Custom Install → Import** and paste `docker-compose.yml`. This compose file builds a local image: CasaOS must support Compose `build` and have the repository directory as its build context. Set the environment values and volume path in the import UI. If your CasaOS version cannot build imported Compose files, use the clone/CLI method above instead.
+To update a custom-installed app, pull the desired repository changes and rebuild `daily-newsletter:local` with the `docker build` command above, then recreate the app/container in CasaOS using the same volume and settings. Do not delete the data directory.
 
-The `x-casaos` metadata describes the main service, architectures, icon, port and volume. If you change the host port, update the CasaOS port mapping/dashboard link accordingly.
+## First-time setup
+
+Open **Admin** and sign in with `ADMIN_USERNAME` (default `admin`) and your password. Add and test RSS or Atom feeds, set your interests and Gemini model, then choose **Generate now**. If the key is not in the environment, enter it in settings. A blank key field preserves the stored value; use the checkbox to clear it. An environment key takes precedence. The schedule and edition dates are UTC, and regenerating on the same UTC day replaces that day's edition.
+
+The database is `/data/newsletter.db` in the container. The database browser offers search, counts, JSON export, SQLite backup, vacuum and confirmed deletion of editions before a chosen date. SQLite backups include any stored API key; JSON exports omit it. Protect backups as carefully as credentials. `/health` is available for monitoring.
 
 ## Security and operations
 
@@ -47,7 +82,7 @@ Admin access is disabled until `ADMIN_PASSWORD` is set. HTTP Basic authenticatio
 
 Use one app instance and one Uvicorn worker: the scheduler and generation lock are in-process. Scheduled runs require the container to be running at the scheduled time. Check `docker compose logs -f` for feed or generation errors. Feed failures do not stop other feeds; no edition is written when no valid stories are returned. Requests have timeouts and a feed size limit. The current schema is initialized on startup with SQLite `user_version=1`.
 
-Back up `/data/newsletter.db` using the database browser, especially before upgrades. To upgrade a checkout, pull the desired changes, then run `docker compose up -d --build`; keep the same data directory. To stop the service use `docker compose down` (the data directory remains).
+Back up `/data/newsletter.db` using the database browser, especially before upgrades. To upgrade a Compose installation, pull the desired changes, then run `docker compose up -d --build`; keep the same data directory. To stop a Compose installation use `docker compose down` (the data directory remains).
 
 ## Local development and GitHub
 

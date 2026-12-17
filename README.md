@@ -2,6 +2,18 @@
 
 A self-hosted web briefing built from your RSS/Atom feeds. FastAPI serves the reader and password-protected admin portal; SQLite stores feeds, settings, editions and articles; APScheduler runs one daily job; and the official Google Gen AI SDK asks Gemini for structured, deduplicated stories. The reader has an archive and search, and the admin includes feed previews and a database browser.
 
+## Releases
+
+Production-ready releases use `YYYY-MM-DD`; development releases use `YYYY-MM-DD-beta1`. The date is the release date. Keep release notes alongside each version and mark beta releases as pre-releases when publishing on GitHub.
+
+### 2026-12-17-beta1 (draft)
+
+- Added RSS/Atom feed management and Gemini-generated daily editions, with scheduling and an archive.
+- Added a password-protected admin portal and SQLite database browser, backups, and maintenance actions.
+- Added Docker Compose and CasaOS configuration, a favicon, and a phone-friendly interface.
+
+These are draft notes for the current development version; no GitHub release or tag has been published by this change.
+
 ## Requirements
 
 Docker with Compose, a [Gemini API key](https://aistudio.google.com/apikey), and a persistent writable directory. Feed content is sent to Google for processing; review the provider's terms and avoid feeds containing sensitive information. Gemini usage may incur charges.

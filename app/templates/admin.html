@@ -12,22 +12,32 @@
 <label class="wide">Tone<input name="tone" value="{{ config.tone }}" required></label>
 <label>Articles per feed<input type="number" name="articles_per_feed" min="1" max="50" value="{{ config.articles_per_feed }}" required></label>
 <label>Daily time (UTC)<input type="time" name="schedule" value="{{ config.schedule }}" required></label>
+<label class="check wide"><input type="checkbox" name="exploration_enabled" {% if config.exploration_enabled == "1" %}checked{% endif %}> Include discovery articles outside my interests</label>
 <label class="wide">Gemini API key <small>{% if key_from_env %}Configured via environment{% elif config.gemini_api_key %}A key is stored; leave blank to keep it{% else %}Not configured{% endif %}</small><input type="password" name="gemini_api_key" autocomplete="new-password" placeholder="Leave blank to keep current key"></label>
 <label class="check"><input type="checkbox" name="clear_key"> Clear stored API key</label>
 <div class="wide"><button>Save settings</button></div>
 </form></section>
-<section><h2>Feeds</h2><p>Add RSS or Atom URLs. Preview tests the saved URL.</p>
+<section class="panel"><h2>Discover sources for your interests</h2><p>Gemini can suggest relevant RSS feeds and webpages based on your topics. Review each suggestion and preview it before relying on it; source suggestions are not added automatically.</p>
+<form method="post" action="/admin/discover"><button>Ask Gemini for source ideas</button></form>
+{% if discovery_message %}<p class="banner error" role="alert">{{ discovery_message }}</p>{% endif %}
+{% if discovered %}<div class="suggestions"><h3>Suggested sources</h3>
+{% for source in discovered %}<div class="list-item"><strong>{{ source.name }}</strong> · {{ "RSS / Atom feed" if source.kind == "feed" else "Webpage" }}<p>{{ source.reason }}</p><small>{{ source.url }}</small>
+<form method="post" action="/admin/sources/preview" class="suggestion-add"><input type="hidden" name="name" value="{{ source.name }}"><input type="hidden" name="url" value="{{ source.url }}"><input type="hidden" name="kind" value="{{ source.kind }}"><button class="secondary">Preview source</button></form>
+</div>{% endfor %}</div>{% endif %}</section>
+<section><h2>Feeds and webpages</h2><p>Add RSS/Atom feeds or a webpage. Gemini selects the most relevant articles from all enabled sources. Preview tests the saved URL.</p>
 {% for feed in feeds %}
 <div class="panel"><form method="post" action="/admin/feeds" class="form-grid">
 <input type="hidden" name="id" value="{{ feed.id }}">
 <label>Name<input name="name" value="{{ feed.name }}" required></label>
-<label>Feed URL<input type="url" name="url" value="{{ feed.url }}" required></label>
+<label>{{ "Feed URL" if feed.kind == "feed" else "Webpage URL" }}<input type="url" name="url" value="{{ feed.url }}" required></label>
+<label>Source type<select name="kind"><option value="feed" {% if feed.kind == "feed" %}selected{% endif %}>RSS / Atom feed</option><option value="webpage" {% if feed.kind == "webpage" %}selected{% endif %}>Webpage</option></select></label>
 <label class="check"><input type="checkbox" name="enabled" {% if feed.enabled %}checked{% endif %}> Enabled</label>
 <div class="actions"><button>Save feed</button><a href="/admin/feeds/{{ feed.id }}/preview">Test / preview</a></div>
 </form><form method="post" action="/admin/feeds/{{ feed.id }}/delete" onsubmit="return confirm('Delete this feed?')"><button class="danger">Delete feed</button></form></div>
 {% else %}<p>No feeds added yet.</p>{% endfor %}
-<div class="panel"><h3>Add a feed</h3><form method="post" action="/admin/feeds" class="form-grid">
-<label>Name<input name="name" required></label><label>Feed URL<input type="url" name="url" required placeholder="https://example.com/feed.xml"></label>
-<label class="check"><input type="checkbox" name="enabled" checked> Enabled</label><div><button>Add feed</button></div>
+<div class="panel"><h3>Add a source</h3><form method="post" action="/admin/feeds" class="form-grid">
+<label>Name<input name="name" required></label><label>URL<input type="url" name="url" required placeholder="https://example.com/feed.xml"></label>
+<label>Source type<select name="kind"><option value="feed">RSS / Atom feed</option><option value="webpage">Webpage</option></select></label>
+<label class="check"><input type="checkbox" name="enabled" checked> Enabled</label><div><button>Add source</button></div>
 </form></div></section>
 {% endblock %}

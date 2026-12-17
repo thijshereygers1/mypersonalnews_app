@@ -389,8 +389,9 @@ class NewsletterTests(unittest.TestCase):
                          (edition_id,))
             ids = [row["id"] for row in conn.execute("SELECT id FROM articles ORDER BY id")]
         response = SimpleNamespace(text=json.dumps({"intro": "Today's news", "front_page": ids[::-1]}))
-        with patch("app.services.generate_content", return_value=response):
+        with patch("app.services.generate_content", return_value=response) as generate_content:
             services.generate_front_page("2026-01-01")
+        self.assertIn("rank exactly 2 distinct", generate_content.call_args.kwargs["contents"])
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT intro FROM editions WHERE id = ?", (edition_id,)).fetchone()[0],
                              "Today's news")

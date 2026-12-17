@@ -55,6 +55,7 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
+app.mount("/images", StaticFiles(directory=str(BASE.parent / "images")), name="images")
 
 
 @app.middleware("http")

@@ -34,4 +34,4 @@ x-casaos:
   category: News
   port_map: "8080"
   index: /
-  icon: https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/rss.png
+  icon: https://raw.githubusercontent.com/thijshereygers1/mypersonalnews_app/main/images/favicon.svg

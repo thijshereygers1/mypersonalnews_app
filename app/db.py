@@ -10,7 +10,7 @@ DEFAULTS = {
     "title": "Daily Newsletter",
     "interests": "Technology, science and world news",
     "tone": "Clear and concise",
-    "model": "gemini-2.0-flash",
+    "model": "gemini-2.5-flash",
     "articles_per_feed": "10",
     "schedule": "07:00",
     "gemini_api_key": "",

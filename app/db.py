@@ -130,6 +130,10 @@ def initialize():
             conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
         if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN language TEXT NOT NULL DEFAULT ''")
+        job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(generation_jobs)")}
+        for column in ("created_at", "started_at", "finished_at"):
+            if column not in job_columns:
+                conn.execute(f"ALTER TABLE generation_jobs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
         conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, attempts, message)
                         SELECT '', edition_date, 'retry', next_at, attempts, message FROM generation_retry""")

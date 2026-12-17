@@ -263,6 +263,16 @@ def admin(request: Request):
                   jobs=jobs, schedules=schedules, standard_sections=services.available_sections())
 
 
+@app.get("/admin/jobs", response_class=HTMLResponse)
+def job_overview(request: Request):
+    with db.connect() as conn:
+        queued = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
+                                 ORDER BY id""").fetchall()
+        history = conn.execute("""SELECT * FROM generation_jobs WHERE state NOT IN ('queued', 'running', 'retry')
+                                  ORDER BY id DESC LIMIT 100""").fetchall()
+    return render(request, "jobs.html", queued=queued, history=history)
+
+
 @app.post("/admin/locations/search", response_class=HTMLResponse)
 async def search_locations(request: Request):
     form = await request.form()
@@ -523,7 +533,7 @@ async def generate_section_form(request: Request):
 def cancel_generation(job_id: int):
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        result = conn.execute("""UPDATE generation_jobs SET state = 'cancelled', message = 'Cancelled by admin.'
+        result = conn.execute("""UPDATE generation_jobs SET state = 'cancelled', message = 'Cancelled by admin.', finished_at = datetime('now')
                                  WHERE id = ? AND state IN ('queued', 'retry')""", (job_id,))
         if not result.rowcount:
             return redirect("Only queued or deferred jobs can be cancelled.", True)

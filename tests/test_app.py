@@ -286,6 +286,21 @@ class NewsletterTests(unittest.TestCase):
                 services.generate_section("Sports", "2026-01-01")
         self.assertIn("New sports", self.client.get("/archive/2026-01-01/sections?section=Sports").text)
 
+    def test_job_overview(self):
+        self.assertEqual(self.client.get("/admin/jobs").status_code, 401)
+        self.assertIn("No jobs are queued", self.client.get("/admin/jobs", auth=self.auth).text)
+        with patch("app.services.dispatch_generation"):
+            self.assertTrue(services.start_generation("Sports"))
+        with db.connect() as conn:
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, message, started_at, finished_at)
+                            VALUES ('', '2026-01-01', 'failed', ?, 'Boom happened', ?, ?)""", (now, now, now))
+        page = self.client.get("/admin/jobs", auth=self.auth).text
+        self.assertIn("Sports", page)
+        self.assertIn("queued", page)
+        self.assertIn("Boom happened", page)
+        self.assertIn("/admin/jobs", self.client.get("/admin", auth=self.auth).text)
+
     def test_section_schedules_and_job_cancellation(self):
         result = self.post("/admin/sections/Sports/schedule", {"schedule": "09:45", "enabled": "on"})
         self.assertEqual(result.status_code, 303)

@@ -16,13 +16,11 @@ The admin portal lets you configure the newsletter and manage feeds:
 
 Production-ready releases use `YYYY-MM-DD`; development releases use `YYYY-MM-DD-beta1`. The date is the release date. Keep release notes alongside each version and mark beta releases as pre-releases when publishing on GitHub.
 
-### 2026-12-17-beta1 (draft)
+### 2026-12-17-beta1
 
 - Added RSS/Atom feed management and Gemini-generated daily editions, with scheduling and an archive.
 - Added a password-protected admin portal and SQLite database browser, backups, and maintenance actions.
 - Added Docker Compose and CasaOS configuration, a favicon, and a phone-friendly interface.
-
-These are draft notes for the current development version; no GitHub release or tag has been published by this change.
 
 ## Requirements
 
@@ -39,36 +37,31 @@ An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.d
    chmod 600 .env
    ```
 
-2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`) and `DATA_DIR` (host directory, default `./data`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
-3. Build and start the app from the repository directory:
+2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`), `DATA_DIR` (host directory, default `./data`) and `APP_VERSION` (image tag, default `2026-12-17-beta1`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
+3. Pull the selected image and start the app from the repository directory:
 
    ```sh
-   docker compose up -d --build
+   docker compose pull
+   docker compose up -d
    ```
 
 4. Open `http://localhost:8080/` on the host, or `http://<host-ip>:8080/` from another device. Substitute your configured `PORT` if changed. Continue with [first-time setup](#first-time-setup).
 
 ## Install as a custom CasaOS app
 
-Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. There is no published image: first build it locally on the CasaOS host, for example over SSH:
-
-```sh
-git clone https://github.com/thijshereygers1/mypersonalnews_app.git
-cd mypersonalnews_app
-docker build -t daily-newsletter:local .
-```
+Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. The tag-publish workflow creates multi-architecture images at `ghcr.io/thijshereygers1/mypersonalnews_app`; choose a published tag such as `2026-12-17-beta1` in the image field to install that version.
 
 In the CasaOS dashboard:
 
-1. Open **App Store → Custom Install** (the wording may vary by CasaOS version). Set the app name to `Daily Newsletter` and the image to `daily-newsletter:local`.
+1. Open **App Store → Custom Install** (the wording may vary by CasaOS version). Set the app name to `Daily Newsletter` and the image to `ghcr.io/thijshereygers1/mypersonalnews_app:2026-12-17-beta1`. Change the suffix after the colon to select another published version.
 2. Add a TCP port mapping: host `8080` to container `8080`. Choose a different unused host port if needed, and set the dashboard web UI port to that host port.
 3. Add a volume mapping: host `/DATA/AppData/daily-newsletter` to container `/data`. Ensure the host directory is writable by the container; this is where the database persists.
 4. Add environment variables `ADMIN_USERNAME=admin` and `ADMIN_PASSWORD` with a long, unique password. Optionally add `GEMINI_API_KEY`, or enter the key later in the admin portal. Do not use the example password from `.env.example`.
 5. Install the app and open it from the dashboard, or browse to `http://<casaos-host-ip>:8080/` (using your chosen host port). Continue with [first-time setup](#first-time-setup).
 
-If your CasaOS version insists on pulling the image and cannot use a locally built image, use the [Docker Compose installation](#install-with-docker-compose) on the CasaOS host instead. For CasaOS-managed storage, set `DATA_DIR=/DATA/AppData/daily-newsletter` in `.env` before starting Compose. The Compose file contains CasaOS metadata, but importing it requires access to the repository as its build context.
+The first GHCR package is private by default. After its first publish, make it public from the package's settings in GitHub if CasaOS should pull without registry credentials. For CasaOS-managed storage, set `DATA_DIR=/DATA/AppData/daily-newsletter` in `.env` before starting Compose. The Compose file contains CasaOS metadata.
 
-To update a custom-installed app, pull the desired repository changes and rebuild `daily-newsletter:local` with the `docker build` command above, then recreate the app/container in CasaOS using the same volume and settings. Do not delete the data directory.
+To update a custom-installed app, change the image tag in CasaOS to the desired version and recreate the app/container using the same volume and settings. Do not delete the data directory.
 
 ## First-time setup
 

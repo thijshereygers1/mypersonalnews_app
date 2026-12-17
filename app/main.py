@@ -52,11 +52,8 @@ for name, columns in COLUMNS.items():
         f"SELECT * FROM {name} WHERE {condition} LIMIT 50 OFFSET ?",
     )
 
-NEWS_SECTIONS = services.STANDARD_SECTIONS
-
-
 def newspaper_sections(articles):
-    sections = {name: [] for name in NEWS_SECTIONS}
+    sections = {name: [] for name in services.available_sections()}
     for article in articles:
         category = article["category"].strip() or "Other News"
         name = services.canonical_section(category)
@@ -64,21 +61,27 @@ def newspaper_sections(articles):
     return sections
 
 
+def section_schedule_map(conn):
+    saved = {services.canonical_section(row["section"]).casefold(): dict(row)
+             for row in conn.execute("SELECT * FROM section_schedules")}
+    return {section: saved[section.casefold()] for section in services.available_sections()
+            if section.casefold() in saved}
+
+
 def schedule_job():
-    hour, minute = map(int, db.settings()["schedule"].split(":"))
-    scheduler.add_job(services.start_generation, "cron", hour=hour, minute=minute, id="daily", replace_existing=True)
+    for job in scheduler.get_jobs():
+        if job.id == "daily" or job.id.startswith("section:"):
+            scheduler.remove_job(job.id)
     scheduler.add_job(services.dispatch_generation, "interval", seconds=10, id="dispatch", replace_existing=True)
     with db.connect() as conn:
-        schedules = {row["section"]: dict(row) for row in conn.execute("SELECT * FROM section_schedules")}
+        schedules = section_schedule_map(conn)
     for section in services.available_sections():
         job_id = "section:" + section
         saved = schedules.get(section)
         if saved and saved["enabled"]:
             hour, minute = map(int, saved["schedule"].split(":"))
-            scheduler.add_job(services.start_generation, "cron", hour=hour, minute=minute,
+            scheduler.add_job(services.start_scheduled_section, "cron", hour=hour, minute=minute,
                               args=[section], id=job_id, replace_existing=True)
-        elif scheduler.get_job(job_id):
-            scheduler.remove_job(job_id)
 
 
 @asynccontextmanager
@@ -133,7 +136,7 @@ def render(request, name, **context):
         ).fetchall() if name == "admin.html" else []
         jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
                                OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall() if name == "admin.html" else []
-        schedules = {row["section"]: dict(row) for row in conn.execute("SELECT * FROM section_schedules")} if name == "admin.html" else {}
+        schedules = section_schedule_map(conn) if name == "admin.html" else {}
     return templates.TemplateResponse(request=request, name=name, context={
         "config": db.settings(), "locations": locations, "instruments": instruments,
         "languages": reader.LANGUAGES, "discovery_articles": discovery_articles,
@@ -257,7 +260,7 @@ def admin(request: Request):
                                    FROM source_suggestions s ORDER BY rowid""").fetchall()
         jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
                                OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall()
-        schedules = {row["section"]: dict(row) for row in conn.execute("SELECT * FROM section_schedules")}
+        schedules = section_schedule_map(conn)
     return render(request, "admin.html", feeds=feeds, status=services.status,
                   key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=discovered,
                   jobs=jobs, schedules=schedules, standard_sections=services.available_sections())
@@ -359,15 +362,15 @@ def discover_sources(request: Request):
 @app.post("/admin/settings")
 async def save_settings(request: Request):
     form = await request.form()
-    values = {key: str(form.get(key, "")).strip() for key in ("title", "interests", "tone", "model", "articles_per_feed", "schedule")}
+    values = {key: str(form.get(key, "")).strip() for key in ("title", "interests", "tone", "model", "articles_per_feed")}
     try:
-        hour, minute = map(int, values["schedule"].split(":"))
         count = int(values["articles_per_feed"])
-        if not (0 <= hour <= 23 and 0 <= minute <= 59 and 1 <= count <= 50 and all(values.values())):
+        topics = [part.strip() for part in values["interests"].split(",")]
+        if not (1 <= count <= 50 and all(values.values()) and all(topics)
+                and all(len(topic) <= 100 and topic != services.FRONT_PAGE_JOB for topic in topics)):
             raise ValueError()
     except ValueError:
-        return redirect("Enter valid settings, a UTC time and 1–50 articles per feed.", True)
-    values["schedule"] = f"{hour:02d}:{minute:02d}"
+        return redirect("Enter valid settings, sections of up to 100 characters and 1–50 articles per feed.", True)
     values["exploration_enabled"] = "1" if form.get("exploration_enabled") else "0"
     language = str(form.get("preferred_language", "")).strip()
     if language:
@@ -502,8 +505,8 @@ def preview_feed(request: Request, feed_id: int):
 
 @app.post("/admin/generate")
 def generate_now():
-    services.start_generation()
-    return redirect("Full edition queued. This page will refresh while it runs.")
+    services.start_edition_generation()
+    return redirect("Sections and front page queued. This page will refresh while they run.")
 
 
 @app.post("/admin/sections/{section}/generate")
@@ -523,15 +526,21 @@ async def generate_section_form(request: Request):
 async def add_section(request: Request):
     form = await request.form()
     raw_section = str(form.get("section", "")).strip()
-    if not raw_section or len(raw_section) > 100 or any(ord(char) < 32 for char in raw_section):
+    if (not raw_section or len(raw_section) > 100 or "," in raw_section
+            or raw_section == services.FRONT_PAGE_JOB or any(ord(char) < 32 for char in raw_section)):
         return redirect("Enter a section name of 1 to 100 printable characters.", True)
     section = services.canonical_section(raw_section)
     if section.casefold() in {name.casefold() for name in services.available_sections()}:
         return redirect("That section already exists.", True)
     with db.connect() as conn:
+        interests = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()[0]
+        conn.execute("UPDATE settings SET value = ? WHERE key = 'interests'",
+                     (", ".join(filter(None, [interests.strip(" ,"), section])),))
+        saved = next((row["section"] for row in conn.execute("SELECT section FROM section_schedules")
+                      if services.canonical_section(row["section"]).casefold() == section.casefold()), section)
         conn.execute("""INSERT INTO section_schedules (section, schedule, enabled, active)
                         VALUES (?, '08:00', 0, 1)
-                        ON CONFLICT(section) DO UPDATE SET enabled = 0, active = 1""", (section,))
+                        ON CONFLICT(section) DO UPDATE SET enabled = 0, active = 1""", (saved,))
     return redirect(f"{section} section added.")
 
 
@@ -545,9 +554,15 @@ async def remove_section(request: Request):
     if not raw_section or section is None:
         raise HTTPException(404, "Unknown section.")
     with db.connect() as conn:
+        interests = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()[0]
+        topics = [topic.strip() for topic in interests.split(",") if topic.strip()
+                  and services.canonical_section(topic).casefold() != section.casefold()]
+        conn.execute("UPDATE settings SET value = ? WHERE key = 'interests'", (", ".join(topics),))
+        saved = next((row["section"] for row in conn.execute("SELECT section FROM section_schedules")
+                      if services.canonical_section(row["section"]).casefold() == section.casefold()), section)
         conn.execute("""INSERT INTO section_schedules (section, schedule, enabled, active)
                         VALUES (?, '08:00', 0, 0)
-                        ON CONFLICT(section) DO UPDATE SET enabled = 0, active = 0""", (section,))
+                        ON CONFLICT(section) DO UPDATE SET enabled = 0, active = 0""", (saved,))
     schedule_job()
     return redirect(f"{section} section removed.")
 
@@ -577,6 +592,9 @@ async def save_section_schedule(request: Request, section: str):
     except ValueError:
         return redirect("Enter a valid UTC time.", True)
     with db.connect() as conn:
+        for row in conn.execute("SELECT section FROM section_schedules").fetchall():
+            if services.canonical_section(row["section"]).casefold() == section.casefold() and row["section"] != section:
+                conn.execute("DELETE FROM section_schedules WHERE section = ?", (row["section"],))
         conn.execute("""INSERT INTO section_schedules (section, schedule, enabled, active)
                         VALUES (?, ?, ?, 1)
                         ON CONFLICT(section) DO UPDATE SET schedule = excluded.schedule,

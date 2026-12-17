@@ -8,7 +8,7 @@ from pathlib import Path
 DB_PATH = Path(os.environ.get("DATABASE_PATH", "/data/newsletter.db"))
 DEFAULTS = {
     "title": "Daily Newsletter",
-    "interests": "Technology, science and world news",
+    "interests": "Local News, Sports, Politics, Finance, Technology, science and world news",
     "tone": "Clear and concise",
     "model": "gemini-2.5-flash",
     "articles_per_feed": "10",
@@ -18,6 +18,17 @@ DEFAULTS = {
     "preferred_language": "nl",
 }
 FALLBACK_LANGUAGE = "en"
+SECTION_ALIASES = {
+    "local": "Local News", "local news": "Local News",
+    "sport": "Sports", "sports": "Sports",
+    "politics": "Politics", "political": "Politics",
+    "finance": "Finance", "financial": "Finance", "business": "Finance",
+}
+
+
+def canonical_section(category):
+    category = category.strip() or "Other News"
+    return SECTION_ALIASES.get(category.casefold(), category)
 
 
 @contextmanager
@@ -38,6 +49,7 @@ def connect():
 
 def initialize():
     with connect() as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS feeds (
@@ -131,13 +143,32 @@ def initialize():
             conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
         if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN language TEXT NOT NULL DEFAULT ''")
+        has_scheduled = "scheduled" in {row["name"] for row in conn.execute("PRAGMA table_info(generation_jobs)")}
+        if not has_scheduled:
+            conn.execute("ALTER TABLE generation_jobs ADD COLUMN scheduled INTEGER NOT NULL DEFAULT 0")
         if "active" not in {row["name"] for row in conn.execute("PRAGMA table_info(section_schedules)")}:
             conn.execute("ALTER TABLE section_schedules ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
+        if version < 9 or (version == 9 and not has_scheduled):
+            interests = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()[0]
+            schedules = conn.execute("SELECT section, active FROM section_schedules").fetchall()
+            inactive = {canonical_section(row["section"]).casefold() for row in schedules if not row["active"]}
+            topics = [part.strip() for part in interests.split(",")
+                      if part.strip() and canonical_section(part).casefold() not in inactive]
+            names = {canonical_section(name).casefold() for name in topics}
+            for row in schedules:
+                if row["active"] and canonical_section(row["section"]).casefold() not in names:
+                    topics.append(row["section"])
+                    names.add(canonical_section(row["section"]).casefold())
+            conn.execute("UPDATE settings SET value = ? WHERE key = 'interests'", (", ".join(topics),))
+            schedule = conn.execute("SELECT value FROM settings WHERE key = 'schedule'").fetchone()[0]
+            existing = {canonical_section(row["section"]).casefold() for row in schedules}
+            conn.executemany("INSERT OR IGNORE INTO section_schedules (section, schedule, enabled) VALUES (?, ?, 1)",
+                             [(topic, schedule) for topic in topics if canonical_section(topic).casefold() not in existing])
         conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, attempts, message)
                         SELECT '', edition_date, 'retry', next_at, attempts, message FROM generation_retry""")
         conn.execute("DELETE FROM generation_retry")
-        conn.execute("PRAGMA user_version = 9")
+        conn.execute("PRAGMA user_version = 10")
 
 
 def settings():

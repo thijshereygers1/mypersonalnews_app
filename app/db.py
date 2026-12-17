@@ -15,7 +15,9 @@ DEFAULTS = {
     "schedule": "07:00",
     "gemini_api_key": "",
     "exploration_enabled": "1",
+    "preferred_language": "nl",
 }
+FALLBACK_LANGUAGE = "en"
 
 
 @contextmanager
@@ -88,8 +90,10 @@ def initialize():
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         if "front_rank" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
+        if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
+            conn.execute("ALTER TABLE articles ADD COLUMN language TEXT NOT NULL DEFAULT ''")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
-        conn.execute("PRAGMA user_version = 5")
+        conn.execute("PRAGMA user_version = 6")
 
 
 def settings():

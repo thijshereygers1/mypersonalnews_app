@@ -76,17 +76,36 @@
 {% for forecast in forecasts %}
 <div class="weather-location"><h3>{{ forecast.name }}</h3>
 {% if forecast.error %}<p role="status">{{ forecast.error }}</p>{% else %}
-<p class="weather-today"><strong>Today · {{ forecast.days[0].date }}</strong> · <span class="weather-icon" aria-hidden="true">{{ weather_icon(forecast.days[0].condition) }}</span> {{ forecast.days[0].condition }} · {{ forecast.days[0].low }}–{{ forecast.days[0].high }} °C</p>
-<h4>Hourly forecast · {{ forecast.days[0].date }}</h4>
-{% if forecast.hours %}
-<div class="forecast-hours" role="region" aria-label="Hourly forecast for {{ forecast.name }} on {{ forecast.days[0].date }}" tabindex="0">
-{% for hour in forecast.hours %}<div class="forecast-hour"><strong>{{ hour.time }}</strong><span class="weather-icon" aria-hidden="true">{{ weather_icon(hour.condition) }}</span><span>{{ hour.condition }}</span><span>{% if hour.temperature is not none %}{{ hour.temperature }} °C{% else %}Temperature unavailable{% endif %}</span><small>{% if hour.rain is not none %}Rain {{ hour.rain }}%{% else %}Rain chance unavailable{% endif %}</small></div>{% endfor %}
-</div>
-{% else %}<p class="empty-section">Hourly forecast unavailable for this edition.</p>{% endif %}
+{% set today = forecast.days[0] %}
+<div class="weather-today"><div class="weather-now"><span class="weather-icon big" aria-hidden="true">{{ weather_icon(today.condition) }}</span><div><strong>Today · {{ today.date }}</strong><br>{{ today.condition }} · {{ today.low }}–{{ today.high }} °C</div></div>
+{% if today.sunrise or today.sunset %}<div class="sun-times">{% if today.sunrise %}<span><span aria-hidden="true">🌅</span> Sunrise {{ today.sunrise }}</span>{% endif %}{% if today.sunset %}<span><span aria-hidden="true">🌇</span> Sunset {{ today.sunset }}</span>{% endif %}</div>{% endif %}</div>
 <h4>Seven-day forecast</h4>
-<div class="forecast-week" aria-label="Seven-day forecast for {{ forecast.name }}">
-{% for day in forecast.days %}<div class="forecast-day"><strong>{{ day.date[5:] }}</strong><span class="weather-icon" aria-hidden="true">{{ weather_icon(day.condition) }}</span><span>{{ day.condition }}</span><span>{{ day.low }}–{{ day.high }} °C</span><small>{% if day.rain is not none %}Rain {{ day.rain }}%{% else %}Rain chance unavailable{% endif %}</small></div>{% endfor %}
-</div><small>{{ forecast.timezone }}</small>
+<div class="forecast-week" role="region" tabindex="0" aria-label="Seven-day forecast for {{ forecast.name }}">
+<div class="week-inner">
+<svg class="week-chart" viewBox="0 0 {{ forecast.chart_width }} {{ forecast.chart_height }}" role="img" aria-label="Daily high and low temperatures">
+{% for day in forecast.chart %}{% if day.weekend %}<rect class="weekend" x="{{ day.col }}" y="0" width="{{ day.col_width }}" height="{{ forecast.chart_height }}"/>{% endif %}{% endfor %}
+<polyline class="line-high" points="{% for day in forecast.chart %}{{ day.x }},{{ day.high_y }} {% endfor %}"/>
+<polyline class="line-low" points="{% for day in forecast.chart %}{{ day.x }},{{ day.low_y }} {% endfor %}"/>
+{% for day in forecast.chart %}<circle class="dot-high" cx="{{ day.x }}" cy="{{ day.high_y }}" r="4"/><text class="label-high" x="{{ day.x }}" y="{{ day.high_y - 12 }}" text-anchor="middle">{{ day.high }}°</text>
+<circle class="dot-low" cx="{{ day.x }}" cy="{{ day.low_y }}" r="4"/><text class="label-low" x="{{ day.x }}" y="{{ day.low_y + 22 }}" text-anchor="middle">{{ day.low }}°</text>{% endfor %}
+</svg>
+<div class="week-heads">{% for day in forecast.chart %}<div class="forecast-day{% if day.weekend %} weekend{% endif %}"><strong>{{ day.weekday }}</strong><small>{{ day.label }}</small><span class="weather-icon" aria-hidden="true" title="{{ day.condition }}">{{ weather_icon(day.condition) }}</span><small>{% if day.rain is not none %}Rain {{ day.rain }}%{% else %}Rain chance unavailable{% endif %}</small>{% if day.sunrise %}<small>↑ {{ day.sunrise }} ↓ {{ day.sunset }}</small>{% endif %}</div>{% endfor %}</div>
+</div></div>
+<h4>Hourly forecast · {{ today.date }}</h4>
+{% if forecast.hours %}
+<div class="forecast-hours" role="region" aria-label="Hourly forecast for {{ forecast.name }} on {{ today.date }}" tabindex="0">
+<table class="hour-matrix"><thead><tr><th>Time</th><th></th><th>Temp</th><th>Feels like</th><th>Wind</th><th></th><th>Showers</th><th>Precip.</th><th>Sun</th></tr></thead><tbody>
+{% for hour in forecast.hours %}<tr class="forecast-hour"><td>{{ hour.time }}</td><td><span class="weather-icon" aria-hidden="true" title="{{ hour.condition }}">{{ weather_icon(hour.condition) }}</span></td>
+<td>{% if hour.temperature is none %}Temperature unavailable{% else %}<span class="temp{% if hour.temperature == forecast.warmest %} warmest{% elif hour.temperature == forecast.coldest %} coldest{% endif %}">{{ hour.temperature }}°C</span>{% endif %}</td>
+<td>{% if hour.feels_like is defined %}{{ hour.feels_like }}°C{% else %}–{% endif %}</td>
+<td>{% if hour.wind_label %}{{ hour.wind_label }} {{ hour.wind_beaufort }}{% else %}–{% endif %}</td>
+<td>{% if hour.wind_degrees is defined %}<span class="wind-arrow" style="transform: rotate({{ (hour.wind_degrees + 180) % 360 }}deg)" title="Wind from {{ hour.wind_label }}">↑</span>{% endif %}</td>
+<td>{% if hour.rain is not none %}{{ hour.rain }}%{% else %}Rain chance unavailable{% endif %}</td>
+<td>{% if hour.precipitation_mm is defined %}{{ "%.1f"|format(hour.precipitation_mm) }} mm{% else %}–{% endif %}</td>
+<td>{% if hour.sun is defined %}{{ hour.sun }}%{% else %}–{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% else %}<p class="empty-section">Hourly forecast unavailable for this edition.</p>{% endif %}
+<small>{{ forecast.timezone }}</small>
 {% endif %}</div>
 {% endfor %}
 <p class="weather-credit">Weather data: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a></p>

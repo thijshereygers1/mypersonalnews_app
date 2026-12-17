@@ -22,6 +22,8 @@ class NewsletterTests(unittest.TestCase):
         db.DB_PATH = Path(self.directory.name) / "newsletter.db"
         self.env = patch.dict(os.environ, {"ADMIN_PASSWORD": "test-password", "GEMINI_API_KEY": "test-key"})
         self.env.start()
+        self.fill = patch("app.services.section_candidates", return_value=[])
+        self.fill.start()
         self.client = TestClient(app)
         self.client.__enter__()
         with db.connect() as conn:
@@ -33,6 +35,7 @@ class NewsletterTests(unittest.TestCase):
     def tearDown(self):
         self.client.__exit__(None, None, None)
         self.env.stop()
+        self.fill.stop()
         db.DB_PATH = self.old_path
         self.directory.cleanup()
 
@@ -63,7 +66,7 @@ class NewsletterTests(unittest.TestCase):
                 row = conn.execute("SELECT name, kind FROM feeds").fetchone()
                 self.assertEqual((row["name"], row["kind"]), ("Existing", "feed"))
                 self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Old story")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
                 self.assertEqual(conn.execute("SELECT image_url, source_description FROM articles").fetchone()[:], ("", ""))
                 self.assertIsNone(conn.execute("SELECT front_rank FROM articles").fetchone()[0])
         finally:
@@ -319,7 +322,7 @@ class NewsletterTests(unittest.TestCase):
             client.return_value.models.generate_content.return_value.text = '{"topics":["Ocean farming"]}'
             with self.assertRaisesRegex(ValueError, "No usable articles"):
                 services.explore_articles(client.return_value, db.settings(), set())
-            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            prompt = client.return_value.models.generate_content.call_args_list[0].kwargs["contents"]
             self.assertIn("Ocean farming", prompt)
 
     def test_exploration_failure_still_publishes_regular_edition(self):
@@ -438,6 +441,33 @@ class NewsletterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unordered"):
             weather.hourly_forecast(samples([0, 2, 1] + list(range(3, 24))), "2026-03-29")
 
+    def test_weather_matrix_sun_times_and_chart(self):
+        daily = {"time": [f"2026-01-0{i}" for i in range(1, 8)], "weather_code": [0] * 7,
+                 "temperature_2m_max": [12.4] * 7, "temperature_2m_min": [3.2] * 7,
+                 "precipitation_probability_max": [20] * 7,
+                 "sunrise": [f"2026-01-0{i}T08:40" for i in range(1, 8)],
+                 "sunset": [f"2026-01-0{i}T16:37" for i in range(1, 8)]}
+        hourly = {"time": [f"2026-01-01T{i:02}:00" for i in range(24)], "weather_code": [3] * 24,
+                  "temperature_2m": [i / 2 for i in range(24)], "precipitation_probability": [10] * 24,
+                  "apparent_temperature": [5.4] * 24, "wind_speed_10m": [14] * 24,
+                  "wind_direction_10m": [180] * 24, "precipitation": [0.25] * 24,
+                  "sunshine_duration": [1800] * 24}
+        response = SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"daily": daily, "hourly": hourly, "timezone": "Europe/Brussels"})
+        with patch("app.weather.requests.get", return_value=response):
+            forecast = weather.fetch_forecast({"latitude": 51, "longitude": 4})
+        self.assertEqual((forecast["days"][0]["sunrise"], forecast["days"][0]["sunset"]), ("08:40", "16:37"))
+        self.assertEqual(forecast["hours"][0], {"time": "00:00", "condition": "Overcast", "temperature": 0, "rain": 10,
+                                                "feels_like": 5, "wind_kmh": 14, "wind_beaufort": 3,
+                                                "wind_degrees": 180, "precipitation_mm": 0.2, "sun": 50})
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("INSERT INTO edition_weather VALUES (?, 1, 'Town', ?)", (edition_id, json.dumps(forecast)))
+        page = self.client.get("/archive/2026-01-01").text
+        for text in ("Sunrise 08:40", "Sunset 16:37", "Feels like", "Showers", "S 3", "0.2 mm", "50%",
+                     'class="week-chart"', 'class="forecast-day weekend"', "Thu", "01-01"):
+            self.assertIn(text, page)
+
     def test_hourly_snapshot_rendering_and_legacy_archive(self):
         edition_id = self.insert_reader_edition()
         days = [{"date": f"2026-01-0{i}", "condition": "Rain", "high": 10, "low": 3, "rain": 20}
@@ -452,7 +482,7 @@ class NewsletterTests(unittest.TestCase):
         with patch("app.weather.requests.get", side_effect=AssertionError("Archives must not refresh")):
             page = self.client.get("/archive/2026-01-01").text
         self.assertEqual(page.count('class="forecast-hour"'), 24)
-        self.assertEqual(page.count('class="forecast-day"'), 14)
+        self.assertEqual(page.count('class="forecast-day'), 14)
         self.assertIn("Hourly forecast · 2026-01-01", page)
         self.assertIn("23:00", page)
         self.assertIn("Temperature unavailable", page)
@@ -496,7 +526,7 @@ class NewsletterTests(unittest.TestCase):
         with patch("app.services.fetch_source", return_value=feed), patch("app.services.genai.Client") as client:
             client.return_value.models.generate_content.return_value.text = json.dumps(response)
             self.assertNotIn("ranking unavailable", services.generate())
-            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            prompt = client.return_value.models.generate_content.call_args_list[0].kwargs["contents"]
             self.assertIn("distinct news topics", prompt)
             page = self.client.get("/").text
             self.assertLess(page.index("Story 4"), page.index("Story 1"))
@@ -558,7 +588,7 @@ class NewsletterTests(unittest.TestCase):
         page = self.client.get("/archive/2026-01-01").text
         for icon in ("☀️", "🌤️", "☁️", "🌧️", "🌨️", "⛈️", "🌡️"):
             self.assertIn(icon, page)
-        self.assertEqual(page.count('class="weather-icon" aria-hidden="true"'), 8)
+        self.assertEqual(page.count('class="weather-icon'), 8)
         self.assertIn("Unknown", page)
 
     def test_generation_preserves_weather_snapshots_and_images(self):
@@ -576,13 +606,13 @@ class NewsletterTests(unittest.TestCase):
                 patch("app.weather.fetch_forecast", side_effect=[forecast, requests.Timeout(), forecast]):
             client.return_value.models.generate_content.return_value.text = result
             self.assertIn("Weather unavailable for: Brussels", services.generate())
-            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            prompt = client.return_value.models.generate_content.call_args_list[0].kwargs["contents"]
             self.assertIn("Antwerp", prompt)
             self.assertIn("Brussels", prompt)
         page = self.client.get("/")
         self.assertIn("https://example.com/photo.jpg", page.text)
         self.assertIn("Weather unavailable for this edition.", page.text)
-        self.assertEqual(page.text.count('class="forecast-day"'), 14)
+        self.assertEqual(page.text.count('class="forecast-day'), 14)
         self.assertIn("Expand", page.text)
         self.assertNotIn("Topics and interests", page.text)
         self.post("/admin/locations/1/delete", {})
@@ -638,7 +668,7 @@ class NewsletterTests(unittest.TestCase):
             client.return_value.models.generate_content.return_value.text = '{"text":"Een langere uitleg."}'
             response = self.client.post(url, headers=self.origin)
             self.assertEqual(response.json(), {"text": "Een langere uitleg."})
-            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            prompt = client.return_value.models.generate_content.call_args_list[0].kwargs["contents"]
             self.assertIn("Scientists report", prompt)
             self.assertIn("language code nl", prompt)
             self.assertEqual(self.client.post(url, headers=self.origin).status_code, 200)
@@ -683,6 +713,71 @@ class NewsletterTests(unittest.TestCase):
             self.assertEqual(response.status_code, 400)
             self.assertIn("five seconds", response.text)
             self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+
+    def test_preferred_language_setting(self):
+        self.assertEqual(db.settings()["preferred_language"], "nl")
+        self.assertIn('<option value="nl" selected>', self.client.get("/admin", auth=self.auth).text)
+        base = {"title": "T", "interests": "i", "tone": "t", "model": "m", "articles_per_feed": "5", "schedule": "07:00"}
+        self.assertEqual(self.post("/admin/settings", {**base, "preferred_language": "xx"}).status_code, 303)
+        self.assertEqual(db.settings()["preferred_language"], "nl")
+        self.post("/admin/settings", {**base, "preferred_language": "de"})
+        self.assertEqual(db.settings()["preferred_language"], "de")
+
+    def test_dutch_articles_stay_dutch_and_come_first(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        feed = [{"title": f"S{i}", "url": f"https://example.com/{i}", "description": ""} for i in range(3)]
+        stories = [{"source_index": i, "category": "News", "title": title, "summary": "x", "why_it_matters": "y",
+                    "language": lang} for i, (title, lang) in enumerate((("English one", "en"), ("Nederlands twee", "nl"), ("Nederlands drie", "nl")))]
+        response = {"intro": "Intro", "stories": stories, "front_page": [0, 1, 2]}
+        with patch("app.services.fetch_source", return_value=feed), patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = json.dumps(response)
+            services.generate()
+            prompt = client.return_value.models.generate_content.call_args_list[0].kwargs["contents"]
+        self.assertIn("never translate a Dutch article", prompt)
+        page = self.client.get("/").text
+        self.assertLess(page.index("Nederlands twee"), page.index("English one"))
+        with db.connect() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT language FROM articles ORDER BY id")], ["nl", "nl", "en"])
+            self.assertEqual([r[0] for r in conn.execute("SELECT title FROM articles WHERE front_rank IS NOT NULL ORDER BY front_rank")][-1], "English one")
+
+    def test_empty_sections_are_filled_from_recommended_feeds_and_search(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        self.post("/admin/locations", {"name": "Utrecht, Netherlands", "latitude": 52, "longitude": 5})
+        self.fill.stop()
+        self.addCleanup(self.fill.start)
+        main = [{"title": "S", "url": "https://example.com/main", "description": ""}]
+        found = [{"title": "Sport nieuws", "url": "https://example.com/sport", "description": "d"}]
+        fed = {"intro": "Hi", "stories": [{"source_index": 0, "category": "Science", "title": "Lokaal", "summary": "x",
+                                            "why_it_matters": "y", "language": "nl"}]}
+        fill = {"intro": "", "stories": [{"source_index": 0, "category": "whatever", "title": "Voetbal", "summary": "x",
+                                           "why_it_matters": "y", "language": "nl"}]}
+        suggestions = {"sources": [{"name": "Sportsite", "url": "https://sport.example/feed", "kind": "feed", "reason": "r"}]}
+
+        def generate_content(**kwargs):
+            prompt = kwargs["contents"]
+            if prompt.startswith("Recommend"):
+                return SimpleNamespace(text=json.dumps(suggestions if "Sports" in prompt else {"sources": []}))
+            if "'Sports'" in prompt:
+                return SimpleNamespace(text=json.dumps(fill))
+            if "newspaper section" in prompt:
+                return SimpleNamespace(text='{"intro":"","stories":[]}')
+            return SimpleNamespace(text=json.dumps(fed))
+
+        def fetch(url, limit):
+            if url.startswith("https://example.com/rss") or url == "https://example.com/rss":
+                return main
+            if "sport.example" in url:
+                return found
+            return []
+
+        with patch("app.services.fetch_source", return_value=main), patch("app.services.fetch_feed", side_effect=fetch) as feeds, \
+                patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.side_effect = generate_content
+            self.assertIn("2 stories", services.generate())
+        self.assertTrue(any("hl=nl" in call.args[0] for call in feeds.call_args_list))
+        self.assertTrue(any("Utrecht" in call.args[0] for call in feeds.call_args_list))
+        sports = self.client.get("/sections?section=Sports").text
+        self.assertIn("Voetbal", sports)
 
 
 if __name__ == "__main__":

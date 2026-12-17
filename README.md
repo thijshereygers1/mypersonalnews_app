@@ -20,6 +20,14 @@ The admin portal lets you configure the newsletter and manage feeds:
 
 Production-ready releases use `YYYY-MM-DD`; development releases use `YYYY-MM-DD-betaN`, starting at `beta1` and incrementing for each beta on that UTC date (`beta2`, `beta3`, and so on). The date is the release date. Keep release notes alongside each version and mark beta releases as pre-releases when publishing on GitHub.
 
+### 2026-12-17-beta5
+
+- Add a preferred article language setting in the admin portal (default Dutch, English fallback). Articles keep their original language and preferred-language articles are prioritized.
+- Fill empty Local News, Sports, Politics and Finance sections using Gemini feed recommendations and news search; ask for more stories per section.
+- Redesign the weather section: a seven-day temperature chart, an hourly matrix (feels like, wind, showers, precipitation, sun) and sunrise/sunset times.
+- Local News and weather use the same saved locations. Upgrade existing databases to schema 6.
+- Live Gemini and weather-provider responses remain unverified in the development environment.
+
 ### 2026-12-17-beta4
 
 - Introduce a classic newspaper front page with three ranked top stories and separate Local News, Sports, Politics, Finance and additional section views.
@@ -66,7 +74,7 @@ An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.d
    chmod 600 .env
    ```
 
-2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`), `DATA_DIR` (host directory, default `./data`) and `APP_VERSION` (image tag, default `2026-12-17-beta4`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
+2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`), `DATA_DIR` (host directory, default `./data`) and `APP_VERSION` (image tag, default `2026-12-17-beta5`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
 3. Pull the selected image and start the app from the repository directory:
 
    ```sh
@@ -78,7 +86,7 @@ An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.d
 
 ## Install as a custom CasaOS app
 
-Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. The tag-publish workflow creates multi-architecture images at `ghcr.io/thijshereygers1/mypersonalnews_app`; choose a published tag such as `2026-12-17-beta4` in the image field to install that version.
+Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. The tag-publish workflow creates multi-architecture images at `ghcr.io/thijshereygers1/mypersonalnews_app`; choose a published tag such as `2026-12-17-beta5` in the image field to install that version.
 
 In the CasaOS dashboard, import the CasaOS-specific Compose file from:
 

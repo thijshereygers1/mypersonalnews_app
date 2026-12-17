@@ -8,6 +8,7 @@
 <form method="post" action="/admin/settings" class="form-grid">
 <label>Newsletter title<input name="title" value="{{ config.title }}" required></label>
 <label>Gemini model<input name="model" value="{{ config.model }}" required></label>
+<label>Preferred article language<select name="preferred_language">{% for code, name in languages.items() %}<option value="{{ code }}" {% if config.preferred_language == code %}selected{% endif %}>{{ name }}</option>{% endfor %}</select><small>Articles stay in their original language. Preferred-language articles are prioritized; English is the fallback.</small></label>
 <label class="wide">Topics and interests<textarea name="interests" required>{{ config.interests }}</textarea></label>
 <label class="wide">Tone<input name="tone" value="{{ config.tone }}" required></label>
 <label>Articles per feed<input type="number" name="articles_per_feed" min="1" max="50" value="{{ config.articles_per_feed }}" required></label>
@@ -18,7 +19,7 @@
 <div class="wide"><button>Save settings</button></div>
 </form></section>
 <section class="panel"><h2>Locations</h2>
-<p>Save up to 10 locations for geographic news relevance and daily weather with a seven-day forecast. Changes apply when the next edition is generated. Locations are shared across this installation.</p>
+<p>Save up to 10 locations. The same locations drive both the Local News section and the weather forecast (with sunrise and sunset). Changes apply when the next edition is generated. Locations are shared across this installation.</p>
 {% for location in locations %}<div class="list-item location-row"><span>{{ location.name }}</span><form method="post" action="/admin/locations/{{ location.id }}/delete"><button class="secondary">Remove</button></form></div>{% else %}<p>No locations saved.</p>{% endfor %}
 <form method="post" action="/admin/locations/search" class="search"><label>Find a city or town<input name="query" minlength="2" maxlength="100" required placeholder="e.g. Antwerp"></label><button>Search locations</button></form>
 {% if location_matches is defined %}

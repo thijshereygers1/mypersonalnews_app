@@ -50,20 +50,14 @@ for name, columns in COLUMNS.items():
         f"SELECT * FROM {name} WHERE {condition} LIMIT 50 OFFSET ?",
     )
 
-NEWS_SECTIONS = ("Local News", "Sports", "Politics", "Finance")
-SECTION_ALIASES = {
-    "local": "Local News", "local news": "Local News",
-    "sport": "Sports", "sports": "Sports",
-    "politics": "Politics", "political": "Politics",
-    "finance": "Finance", "financial": "Finance", "business": "Finance",
-}
+NEWS_SECTIONS = services.STANDARD_SECTIONS
 
 
 def newspaper_sections(articles):
     sections = {name: [] for name in NEWS_SECTIONS}
     for article in articles:
         category = article["category"].strip() or "Other News"
-        name = SECTION_ALIASES.get(category.casefold(), category)
+        name = services.canonical_section(category)
         sections.setdefault(name, []).append(article)
     return sections
 
@@ -122,7 +116,7 @@ def render(request, name, **context):
                JOIN editions e ON e.id = a.edition_id ORDER BY e.date DESC, a.id DESC LIMIT 20"""
         ).fetchall() if name == "admin.html" else []
     return templates.TemplateResponse(request=request, name=name, context={
-        "config": db.settings(), "locations": locations, "discovery_articles": discovery_articles, **context})
+        "config": db.settings(), "locations": locations, "languages": reader.LANGUAGES, "discovery_articles": discovery_articles, **context})
 
 
 def redirect(message, error=False, path="/admin"):
@@ -150,7 +144,7 @@ def edition_page(request, day=None, section=None):
                WHERE a.edition_id = ? ORDER BY a.id""", (edition["id"],)
         ).fetchall() if edition else []
         dates = [row["date"] for row in conn.execute("SELECT date FROM editions ORDER BY date DESC")]
-        forecasts = [{"name": row["location_name"], **json.loads(row["forecast"])} for row in conn.execute(
+        forecasts = [{"name": row["location_name"], **weather.present(json.loads(row["forecast"]))} for row in conn.execute(
             "SELECT * FROM edition_weather WHERE edition_id = ? ORDER BY location_name",
             (edition["id"],))] if edition else []
     sections = newspaper_sections(articles)
@@ -308,6 +302,11 @@ async def save_settings(request: Request):
         return redirect("Enter valid settings, a UTC time and 1–50 articles per feed.", True)
     values["schedule"] = f"{hour:02d}:{minute:02d}"
     values["exploration_enabled"] = "1" if form.get("exploration_enabled") else "0"
+    language = str(form.get("preferred_language", "")).strip()
+    if language:
+        if language not in reader.LANGUAGES:
+            return redirect("Choose a supported article language.", True)
+        values["preferred_language"] = language
     if str(form.get("gemini_api_key", "")).strip():
         values["gemini_api_key"] = str(form["gemini_api_key"]).strip()
     if form.get("clear_key"):

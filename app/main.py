@@ -23,12 +23,14 @@ BASE = Path(__file__).parent
 log = logging.getLogger(__name__)
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 scheduler = BackgroundScheduler(timezone="UTC")
-TABLES = ("feeds", "settings", "editions", "articles")
+TABLES = ("feeds", "settings", "editions", "articles", "exploration_articles", "exploration_feedback")
 COLUMNS = {
     "feeds": ("id", "name", "url", "kind", "enabled"),
     "settings": ("key", "value"),
     "editions": ("id", "date", "title", "intro", "created_at"),
     "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url"),
+    "exploration_articles": ("id", "edition_id", "topic", "title", "summary", "why_it_matters", "source_url", "feed_name", "feed_url"),
+    "exploration_feedback": ("source_url", "topic", "interested"),
 }
 SEARCH_QUERIES = {}
 for name, columns in COLUMNS.items():
@@ -108,8 +110,13 @@ def edition_page(request, day=None):
         if day and not edition:
             raise HTTPException(404, "Edition not found")
         articles = conn.execute("SELECT * FROM articles WHERE edition_id = ? ORDER BY category, id", (edition["id"],)).fetchall() if edition else []
+        exploration = conn.execute(
+            """SELECT a.*, f.interested, EXISTS(SELECT 1 FROM feeds WHERE url = a.feed_url) AS followed
+               FROM exploration_articles a LEFT JOIN exploration_feedback f ON f.source_url = a.source_url
+               WHERE a.edition_id = ? ORDER BY a.id""", (edition["id"],)
+        ).fetchall() if edition else []
         dates = [row["date"] for row in conn.execute("SELECT date FROM editions ORDER BY date DESC")]
-    return render(request, "edition.html", edition=edition, articles=articles, dates=dates)
+    return render(request, "edition.html", edition=edition, articles=articles, exploration=exploration, dates=dates)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -174,6 +181,7 @@ async def save_settings(request: Request):
     except ValueError:
         return redirect("Enter valid settings, a UTC time and 1–50 articles per feed.", True)
     values["schedule"] = f"{hour:02d}:{minute:02d}"
+    values["exploration_enabled"] = "1" if form.get("exploration_enabled") else "0"
     if str(form.get("gemini_api_key", "")).strip():
         values["gemini_api_key"] = str(form["gemini_api_key"]).strip()
     if form.get("clear_key"):
@@ -182,6 +190,57 @@ async def save_settings(request: Request):
         conn.executemany("UPDATE settings SET value = ? WHERE key = ?", [(value, key) for key, value in values.items()])
     schedule_job()
     return redirect("Settings saved.")
+
+
+@app.post("/admin/exploration/{article_id}/feedback")
+async def exploration_feedback(request: Request, article_id: int):
+    form = await request.form()
+    vote = str(form.get("vote", ""))
+    if vote not in ("interested", "not_interested"):
+        raise HTTPException(400, "Invalid feedback.")
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        article = conn.execute(
+            """SELECT a.*, e.date FROM exploration_articles a
+               JOIN editions e ON e.id = a.edition_id WHERE a.id = ?""", (article_id,)
+        ).fetchone()
+        if not article:
+            raise HTTPException(404, "Exploration article not found.")
+        existing = conn.execute("SELECT 1 FROM exploration_feedback WHERE source_url = ?", (article["source_url"],)).fetchone()
+        if existing:
+            message = "Feedback was already recorded for this article."
+        else:
+            interested = int(vote == "interested")
+            conn.execute("INSERT INTO exploration_feedback (source_url, topic, interested) VALUES (?, ?, ?)",
+                         (article["source_url"], article["topic"], interested))
+            if interested:
+                interests = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()[0]
+                if article["topic"].casefold() not in {part.strip().casefold() for part in interests.split(",")}:
+                    conn.execute("UPDATE settings SET value = ? WHERE key = 'interests'",
+                                 (interests.rstrip(" ,") + ", " + article["topic"],))
+                message = "Thanks! The topic was added to your interests."
+            else:
+                message = "Thanks! We will avoid this topic in future explorations."
+    return redirect(message, path="/archive/" + article["date"])
+
+
+@app.post("/admin/exploration/{article_id}/follow")
+def follow_exploration_feed(article_id: int):
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        article = conn.execute(
+            """SELECT a.*, e.date FROM exploration_articles a
+               JOIN editions e ON e.id = a.edition_id WHERE a.id = ?""", (article_id,)
+        ).fetchone()
+        if not article:
+            raise HTTPException(404, "Exploration article not found.")
+        if conn.execute("SELECT 1 FROM feeds WHERE url = ?", (article["feed_url"],)).fetchone():
+            message = "This topic feed is already in your source list."
+        else:
+            conn.execute("INSERT INTO feeds (name, url, kind, enabled) VALUES (?, ?, 'feed', 1)",
+                         (article["feed_name"], article["feed_url"]))
+            message = "Topic feed added to your sources."
+    return redirect(message, path="/archive/" + article["date"])
 
 
 @app.post("/admin/feeds")

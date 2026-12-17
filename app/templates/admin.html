@@ -12,6 +12,7 @@
 <label class="wide">Tone<input name="tone" value="{{ config.tone }}" required></label>
 <label>Articles per feed<input type="number" name="articles_per_feed" min="1" max="50" value="{{ config.articles_per_feed }}" required></label>
 <label>Daily time (UTC)<input type="time" name="schedule" value="{{ config.schedule }}" required></label>
+<label class="check wide"><input type="checkbox" name="exploration_enabled" {% if config.exploration_enabled == "1" %}checked{% endif %}> Include discovery articles outside my interests</label>
 <label class="wide">Gemini API key <small>{% if key_from_env %}Configured via environment{% elif config.gemini_api_key %}A key is stored; leave blank to keep it{% else %}Not configured{% endif %}</small><input type="password" name="gemini_api_key" autocomplete="new-password" placeholder="Leave blank to keep current key"></label>
 <label class="check"><input type="checkbox" name="clear_key"> Clear stored API key</label>
 <div class="wide"><button>Save settings</button></div>

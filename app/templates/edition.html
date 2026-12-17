@@ -10,6 +10,22 @@
 <article class="card"><h3>{{ story.title }}</h3><p>{{ story.summary }}</p><p><strong>Why it matters:</strong> {{ story.why_it_matters }}</p><a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer">Read at {{ story.source_name }} ↗</a></article>
 {% endfor %}</div></section>
 {% endfor %}
+{% if exploration %}
+<section><h2>Explore something new</h2><p>These articles explore topics outside your saved interests. Feedback and following a topic feed update the shared profile and require admin sign-in.</p><div class="cards">
+{% for story in exploration %}
+<article class="card"><p class="eyebrow">{{ story.topic }}</p><h3>{{ story.title }}</h3><p>{{ story.summary }}</p><p><strong>Why it matters:</strong> {{ story.why_it_matters }}</p>
+<a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer">Read article ↗</a>
+{% if story.interested is none %}
+<p>Was this article interesting?</p>
+<form method="post" action="/admin/exploration/{{ story.id }}/feedback" class="actions">
+<button name="vote" value="interested">Interesting</button><button name="vote" value="not_interested" class="secondary">Not interesting</button>
+</form>
+{% elif story.interested %}<p>Feedback: interesting</p>{% else %}<p>Feedback: not interesting</p>{% endif %}
+{% if story.followed %}<p>Topic feed already added</p>{% else %}
+<form method="post" action="/admin/exploration/{{ story.id }}/follow"><button class="secondary">Follow this topic feed</button></form>{% endif %}
+</article>
+{% endfor %}</div></section>
+{% endif %}
 <nav class="date-nav" aria-label="Edition navigation">
 {% set i = dates.index(edition.date) %}
 {% if i + 1 < dates|length %}<a href="/archive/{{ dates[i + 1] }}">← Older edition</a>{% endif %}

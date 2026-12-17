@@ -1,0 +1,36 @@
+services:
+  newsletter:
+    image: ghcr.io/thijshereygers1/mypersonalnews_app:2026-12-17-beta1
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - /DATA/AppData/daily-newsletter:/data
+    environment:
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: admin
+      GEMINI_API_KEY: ""
+    x-casaos:
+      ports:
+        - container: "8080"
+          description:
+            en_us: Web interface
+      volumes:
+        - container: /data
+          description:
+            en_us: Persistent newsletter database
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: newsletter
+  title:
+    en_us: Daily Newsletter
+  description:
+    en_us: A private daily briefing generated from your RSS and Atom feeds.
+  tagline:
+    en_us: Your news, thoughtfully collected.
+  category: News
+  port_map: "8080"
+  index: /
+  icon: https://raw.githubusercontent.com/thijshereygers1/mypersonalnews_app/main/images/favicon.svg

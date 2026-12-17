@@ -11,6 +11,7 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
+import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -158,6 +159,9 @@ def discover_sources(request: Request):
     try:
         discovered = services.recommend_sources()
         message = None
+    except services.GenerationError as exc:
+        discovered = []
+        message = str(exc)
     except Exception:
         log.exception("Source discovery failed")
         discovered = []
@@ -275,6 +279,9 @@ async def preview_suggested_source(request: Request):
         items = services.fetch_source(url, kind, 5)
         return render(request, "preview.html", feed={"name": name, "url": url, "kind": kind},
                       items=items, can_add=True)
+    except requests.RequestException as exc:
+        log.warning("Suggested source preview failed: %s", exc)
+        return redirect(services.source_error(exc), True)
     except Exception:
         log.exception("Suggested source preview failed")
         return redirect("Source preview failed. Check the URL and server logs.", True)
@@ -296,6 +303,9 @@ def preview_feed(request: Request, feed_id: int):
     try:
         items = services.fetch_source(feed["url"], feed["kind"], 5)
         return render(request, "preview.html", feed=feed, items=items)
+    except requests.RequestException as exc:
+        log.warning("Source preview failed for %s: %s", feed["name"], exc)
+        return redirect(services.source_error(exc), True)
     except Exception:
         return redirect("Feed preview failed. Check the URL and server logs.", True)
 

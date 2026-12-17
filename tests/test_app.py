@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from google.genai import errors
+import requests
 
 from app import db, services
 from app.main import app
@@ -157,6 +159,73 @@ class NewsletterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 services.generate()
         self.assertIn("Keep", self.client.get("/").text)
+
+    def test_gemini_unavailable_preserves_edition_and_releases_lock(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        item = [{"title": "Original", "url": "https://example.com/story", "description": ""}]
+        response = '{"intro":"Welcome","stories":[{"source_index":0,"category":"News","title":"Keep this edition","summary":"Summary","why_it_matters":"Impact"}]}'
+        with patch("app.services.fetch_feed", return_value=item), patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = response
+            services.generate()
+            client.return_value.models.generate_content.side_effect = errors.ServerError(
+                503, {"error": {"message": "High demand", "status": "UNAVAILABLE"}})
+            self.assertTrue(services.lock.acquire(blocking=False))
+            services.status["running"] = True
+            services.run_generation()
+        self.assertIn("temporarily unavailable or busy", services.status["message"])
+        self.assertFalse(services.status["running"])
+        self.assertFalse(services.lock.locked())
+        self.assertIn("Keep this edition", self.client.get("/").text)
+
+    def test_gemini_discovery_errors_are_actionable(self):
+        for code, expected in ((503, "temporarily unavailable"), (429, "quota"),
+                               (403, "denied access"), (404, "model was not found")):
+            with self.subTest(code=code), patch("app.services.genai.Client") as client:
+                error_type = errors.ServerError if code >= 500 else errors.ClientError
+                client.return_value.models.generate_content.side_effect = error_type(
+                    code, {"error": {"message": "Do not expose provider details"}})
+                response = self.post("/admin/discover", {})
+                self.assertIn(expected, response.text)
+                self.assertNotIn("Do not expose provider details", response.text)
+
+    def test_missing_api_key_is_an_actionable_setup_error(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            self.assertTrue(services.lock.acquire(blocking=False))
+            services.status["running"] = True
+            services.run_generation()
+            self.assertEqual(services.status["message"], "Configure a Gemini API key before generating.")
+            self.assertFalse(services.status["running"])
+            self.assertFalse(services.lock.locked())
+            response = self.post("/admin/discover", {})
+            self.assertIn("Configure a Gemini API key before discovering sources.", response.text)
+
+    def test_source_connection_errors_are_actionable(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        for error, expected in ((requests.ConnectionError("DNS failed"), "DNS and network access"),
+                                (requests.Timeout("Too slow"), "source timed out")):
+            with self.subTest(error=type(error).__name__), patch("app.services.fetch_source", side_effect=error):
+                response = self.client.get("/admin/feeds/1/preview", auth=self.auth)
+                self.assertIn(expected, response.text)
+                with self.assertRaisesRegex(services.GenerationError, expected):
+                    services.generate()
+
+    def test_blocked_source_has_actionable_preview_and_does_not_stop_generation(self):
+        self.post("/admin/feeds", {"name": "Blocked", "url": "https://example.com/blocked", "enabled": "on"})
+        self.post("/admin/feeds", {"name": "Working", "url": "https://example.com/rss", "enabled": "on"})
+        blocked_response = requests.Response()
+        blocked_response.status_code = 403
+        blocked = requests.HTTPError("Forbidden", response=blocked_response)
+        with patch("app.services.fetch_source", side_effect=blocked):
+            preview = self.client.get("/admin/feeds/1/preview", auth=self.auth)
+            self.assertIn("HTTP 403", preview.text)
+            self.assertIn("official RSS/Atom", preview.text)
+        item = [{"title": "News", "url": "https://example.com/story", "description": ""}]
+        response = '{"intro":"Welcome","stories":[{"source_index":0,"category":"News","title":"Working story","summary":"Summary","why_it_matters":"Impact"}]}'
+        with patch("app.services.fetch_source", side_effect=[blocked, item]), patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = response
+            message = services.generate()
+        self.assertIn("Blocked: HTTP 403", message)
+        self.assertIn("Working story", self.client.get("/").text)
 
     def test_generation_reports_actionable_feed_errors(self):
         with self.assertRaisesRegex(services.GenerationError, "No feeds are enabled"):

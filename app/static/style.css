@@ -235,6 +235,10 @@ small { font-weight: 400; }
 .wind-arrow { display: inline-block; color: #1d3a73; font-weight: 700; }
 .weather-icon { font-size: 1.4rem; line-height: 1; }
 .location-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.market-tracking { margin-block: 1.5rem; }
+.market-chart { border-top: 1px solid #aaa; padding-block: 1rem; break-inside: avoid; }
+.market-chart h4 { margin: 0 0 .5rem; }
+.market-graph { width: 100%; max-width: 600px; height: auto; color: #1d3a73; }
 @media (max-width: 640px) {
   .wrap { width: min(100% - 32px, 540px); }
   .nav { min-height: 0; align-items: stretch; flex-direction: column; gap: 4px; padding-block: 12px 9px; }

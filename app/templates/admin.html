@@ -4,6 +4,17 @@
 <div class="actions"><a class="button secondary" href="/admin/db">Database browser</a><form method="post" action="/admin/generate"><button {% if status.running %}disabled{% endif %}>{% if status.running %}Generating…{% else %}Generate now{% endif %}</button></form></div>
 {% if status.message %}<div class="banner" role="status">{{ status.message }}</div>{% endif %}
 {% if status.running %}<meta http-equiv="refresh" content="5">{% endif %}
+{% if standard_sections is defined %}
+<section class="panel"><h2>Section generation</h2><p>Generate one section without replacing the others, or schedule it daily in UTC. Jobs run in order, one at a time; deferred jobs retain completed work and hold later jobs until retried or cancelled.</p>
+{% for section in standard_sections %}{% set saved = schedules.get(section, {}) %}
+<div class="list-item"><h3>{{ section }}</h3>
+<form method="post" action="/admin/sections/generate"><input type="hidden" name="section" value="{{ section }}"><button class="secondary">Generate {{ section }} now</button></form>
+<form method="post" action="/admin/sections/schedule" class="actions"><input type="hidden" name="section" value="{{ section }}">
+<label>Daily time (UTC) <input type="time" name="schedule" value="{{ saved.get('schedule', '08:00') }}" required></label>
+<label class="check"><input type="checkbox" name="enabled" {% if saved.get('enabled') %}checked{% endif %}> Enable daily run</label><button>Save schedule</button>
+</form></div>{% endfor %}
+{% if jobs %}<h3>Recent generation jobs</h3>{% for job in jobs %}<div><p><strong>{{ job.section or "Full edition" }}</strong> · {{ job.edition_date }} · {{ job.state }}{% if job.state == "retry" %} · retry after {{ job.next_at }}{% endif %}{% if job.message %} · {{ job.message }}{% endif %}</p>{% if job.state in ("retry", "queued") %}<form method="post" action="/admin/jobs/{{ job.id }}/cancel"><button class="secondary">Cancel job</button></form>{% endif %}</div>{% endfor %}{% endif %}
+</section>{% endif %}
 <section class="panel"><h2>Newsletter settings</h2><p>The schedule runs daily in UTC. Environment API keys take precedence over stored keys.</p>
 <form method="post" action="/admin/settings" class="form-grid">
 <label>Newsletter title<input name="title" value="{{ config.title }}" required></label>
@@ -18,6 +29,13 @@
 <label class="check"><input type="checkbox" name="clear_key"> Clear stored API key</label>
 <div class="wide"><button>Save settings</button></div>
 </form></section>
+<section class="panel"><h2>Stocks and ETFs</h2>
+<p>Track up to 20 instruments. Use a Stooq ticker with its exchange suffix, for example <code>AAPL.US</code>. Verify the chart after adding; availability varies by exchange.</p>
+{% for instrument in instruments %}<div class="list-item location-row"><span><strong>{{ instrument.symbol }}</strong> · {{ instrument.name }}</span><form method="post" action="/admin/instruments/{{ instrument.symbol }}/delete"><button class="secondary">Remove</button></form></div>{% else %}<p>No instruments tracked.</p>{% endfor %}
+<form method="post" action="/admin/instruments" class="form-grid">
+<label>Ticker<input name="symbol" required maxlength="25" placeholder="AAPL.US"></label>
+<label>Company or fund name<input name="name" required maxlength="100" placeholder="Apple"></label>
+<div><button>Add instrument</button></div></form></section>
 <section class="panel"><h2>Locations</h2>
 <p>Save up to 10 locations. The same locations drive both the Local News section and the weather forecast (with sunrise and sunset). Changes apply when the next edition is generated. Locations are shared across this installation.</p>
 {% for location in locations %}<div class="list-item location-row"><span>{{ location.name }}</span><form method="post" action="/admin/locations/{{ location.id }}/delete"><button class="secondary">Remove</button></form></div>{% else %}<p>No locations saved.</p>{% endfor %}
@@ -43,18 +61,19 @@
 {% if discovery_message %}<p class="banner error" role="alert">{{ discovery_message }}</p>{% endif %}
 {% if discovered %}<div class="suggestions"><h3>Suggested sources</h3>
 {% for source in discovered %}<div class="list-item"><strong>{{ source.name }}</strong> · {{ "RSS / Atom feed" if source.kind == "feed" else "Webpage" }}<p>{{ source.reason }}</p><small>{{ source.url }}</small>
+{% if source.added %}<p>Already added</p>{% else %}<form method="post" action="/admin/feeds" class="suggestion-add"><input type="hidden" name="name" value="{{ source.name }}"><input type="hidden" name="url" value="{{ source.url }}"><input type="hidden" name="kind" value="{{ source.kind }}"><input type="hidden" name="enabled" value="on"><button>Add source</button></form>{% endif %}
 <form method="post" action="/admin/sources/preview" class="suggestion-add"><input type="hidden" name="name" value="{{ source.name }}"><input type="hidden" name="url" value="{{ source.url }}"><input type="hidden" name="kind" value="{{ source.kind }}"><button class="secondary">Preview source</button></form>
 </div>{% endfor %}</div>{% endif %}</section>
 <section><h2>Feeds and webpages</h2><p>Add RSS/Atom feeds or a webpage. Gemini selects the most relevant articles from all enabled sources. Preview tests the saved URL.</p>
 {% for feed in feeds %}
-<div class="panel"><form method="post" action="/admin/feeds" class="form-grid">
+<details class="panel"><summary>{{ feed.name }} · {{ "Enabled" if feed.enabled else "Disabled" }} · {{ "RSS / Atom" if feed.kind == "feed" else "Webpage" }}</summary><form method="post" action="/admin/feeds" class="form-grid">
 <input type="hidden" name="id" value="{{ feed.id }}">
 <label>Name<input name="name" value="{{ feed.name }}" required></label>
 <label>{{ "Feed URL" if feed.kind == "feed" else "Webpage URL" }}<input type="url" name="url" value="{{ feed.url }}" required></label>
 <label>Source type<select name="kind"><option value="feed" {% if feed.kind == "feed" %}selected{% endif %}>RSS / Atom feed</option><option value="webpage" {% if feed.kind == "webpage" %}selected{% endif %}>Webpage</option></select></label>
 <label class="check"><input type="checkbox" name="enabled" {% if feed.enabled %}checked{% endif %}> Enabled</label>
 <div class="actions"><button>Save feed</button><a href="/admin/feeds/{{ feed.id }}/preview">Test / preview</a></div>
-</form><form method="post" action="/admin/feeds/{{ feed.id }}/delete" onsubmit="return confirm('Delete this feed?')"><button class="danger">Delete feed</button></form></div>
+</form><form method="post" action="/admin/feeds/{{ feed.id }}/delete" onsubmit="return confirm('Delete this feed?')"><button class="danger">Delete feed</button></form></details>
 {% else %}<p>No feeds added yet.</p>{% endfor %}
 <div class="panel"><h3>Add a source</h3><form method="post" action="/admin/feeds" class="form-grid">
 <label>Name<input name="name" required></label><label>URL<input type="url" name="url" required placeholder="https://example.com/feed.xml"></label>

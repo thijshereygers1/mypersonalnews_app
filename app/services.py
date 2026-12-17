@@ -4,12 +4,15 @@ import logging
 import os
 import threading
 import json
-from datetime import datetime, timezone
+import hashlib
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+from types import SimpleNamespace
 from typing import Literal
 from urllib.parse import urlencode, urldefrag, urljoin, urlparse
 
 import feedparser
+import httpx2
 import requests
 from google import genai
 from google.genai import errors, types
@@ -20,6 +23,7 @@ from . import db, weather
 log = logging.getLogger(__name__)
 lock = threading.Lock()
 status = {"running": False, "message": ""}
+job_context = threading.local()
 MAX_FEED_BYTES = 2_000_000
 
 
@@ -92,6 +96,7 @@ class PageLinks(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.title = ""
         self.description = ""
+        self.published = ""
         self.links = []
         self._title_depth = 0
         self._anchor = None
@@ -102,6 +107,9 @@ class PageLinks(HTMLParser):
             self._title_depth += 1
         elif tag == "meta" and attributes.get("name", "").lower() == "description":
             self.description = attributes.get("content", "")[:2000]
+        elif tag == "meta" and (attributes.get("property", "").lower() == "article:published_time"
+                                or attributes.get("itemprop", "").lower() == "datepublished"):
+            self.published = attributes.get("content", "")
         elif tag == "a" and attributes.get("href"):
             self._anchor = [attributes["href"], []]
         elif self._anchor and tag not in ("br", "img"):
@@ -128,9 +136,45 @@ class GenerationError(ValueError):
     """A safe, actionable error that can be shown in the admin portal."""
 
 
+class TransientGenerationError(GenerationError):
+    """A provider failure that can be retried later."""
+
+
+def checkpoint_key(kind, value):
+    return kind + ":" + hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def read_checkpoint(key):
+    job_id = getattr(job_context, "job_id", None)
+    if job_id is None:
+        return None
+    with db.connect() as conn:
+        row = conn.execute("SELECT content FROM generation_checkpoints WHERE job_id = ? AND cache_key = ?",
+                           (job_id, key)).fetchone()
+    return row["content"] if row else None
+
+
+def write_checkpoint(key, content):
+    job_id = getattr(job_context, "job_id", None)
+    if job_id is not None:
+        with db.connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO generation_checkpoints VALUES (?, ?, ?)", (job_id, key, content))
+
+
 def generate_content(client, **kwargs):
+    schema = getattr(kwargs.get("config"), "response_schema", None)
+    cache_key = None
+    if getattr(job_context, "job_id", None) is not None and isinstance(schema, type) and issubclass(schema, BaseModel):
+        cache_key = checkpoint_key("gemini", [kwargs.get("model"), kwargs.get("contents"), schema.__name__])
+        cached = read_checkpoint(cache_key)
+        if cached is not None:
+            return SimpleNamespace(text=cached)
     try:
-        return client.models.generate_content(**kwargs)
+        response = client.models.generate_content(**kwargs)
+        if cache_key:
+            schema.model_validate_json(response.text)
+            write_checkpoint(cache_key, response.text)
+        return response
     except errors.APIError as exc:
         if exc.code in (500, 502, 503, 504):
             message = "Gemini is temporarily unavailable or busy. Try again later, or choose another available Gemini model in settings."
@@ -143,7 +187,11 @@ def generate_content(client, **kwargs):
         else:
             message = "Gemini rejected the request. Check the selected model and API settings; see server logs for details."
         log.warning("Gemini request failed with HTTP %s", exc.code)
-        raise GenerationError(message) from exc
+        error = TransientGenerationError if exc.code in (429, 500, 502, 503, 504) else GenerationError
+        raise error(message) from exc
+    except (httpx2.TimeoutException, httpx2.NetworkError, requests.Timeout, TimeoutError) as exc:
+        log.warning("Gemini connection failed: %s", exc)
+        raise TransientGenerationError("Gemini could not be reached or timed out. Try again later.") from exc
 
 
 def source_error(exc):
@@ -181,6 +229,8 @@ def fetch_feed(url, limit):
         {"title": entry.get("title", "Untitled"), "url": entry.get("link", ""),
          "description": entry.get("summary", "")[:2000],
          "image_url": source_image(entry, url),
+         "source_date": datetime(*entry.published_parsed[:6], tzinfo=timezone.utc).date().isoformat()
+         if entry.get("published_parsed") else "",
          "language": (entry.get("language") or parsed.feed.get("language") or "")[:2].lower()}
         for entry in parsed.entries[:limit] if valid_url(entry.get("link", ""))
     ]
@@ -200,6 +250,8 @@ def fetch_webpage(url, limit):
         encoding = response.encoding or "utf-8"
     parser = PageLinks()
     parser.feed(bytes(data).decode(encoding, errors="replace"))
+    if parser.published:
+        parser.links = []
     page_host = (urlparse(page_url).hostname or "").lower()
     items = []
     seen = set()
@@ -217,6 +269,14 @@ def fetch_webpage(url, limit):
     if not items and parser.title.strip():
         items.append({"title": parser.title.strip()[:300], "url": page_url,
                       "description": parser.description})
+        if parser.published:
+            try:
+                published = datetime.fromisoformat(parser.published.replace("Z", "+00:00"))
+                if published.tzinfo:
+                    published = published.astimezone(timezone.utc)
+                items[-1]["source_date"] = published.date().isoformat()
+            except ValueError:
+                log.info("Unrecognized publication date on webpage %s", page_url)
         image = PageImage()
         image.feed(bytes(data).decode(encoding, errors="replace"))
         image_url = urljoin(page_url, image.url) if image.url else ""
@@ -231,6 +291,29 @@ def fetch_source(url, kind, limit):
     if kind != "feed":
         raise ValueError("Unknown source type.")
     return fetch_feed(url, limit)
+
+
+def cached_source(url, kind, limit):
+    key = checkpoint_key("source", [url, kind, limit])
+    checkpoint = read_checkpoint(key)
+    if checkpoint is not None:
+        return json.loads(checkpoint)
+    now = datetime.now(timezone.utc)
+    with db.connect() as conn:
+        cached = conn.execute(
+            "SELECT items FROM source_cache WHERE url = ? AND kind = ? AND item_limit = ? AND fetched_at >= ?",
+            (url, kind, limit, (now - timedelta(minutes=15)).isoformat()),
+        ).fetchone()
+    if cached:
+        write_checkpoint(key, cached["items"])
+        return json.loads(cached["items"])
+    items = fetch_source(url, kind, limit)
+    if items:
+        with db.connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO source_cache VALUES (?, ?, ?, ?, ?)",
+                         (url, kind, limit, now.isoformat(), json.dumps(items, ensure_ascii=False)))
+        write_checkpoint(key, json.dumps(items, ensure_ascii=False))
+    return items
 
 
 def recommend_sources():
@@ -273,6 +356,18 @@ SECTION_QUERIES = {"Sports": "sports", "Politics": "politics", "Finance": "finan
 STORIES_PER_SECTION = 5
 
 
+def available_sections():
+    with db.connect() as conn:
+        categories = [row["category"] for row in conn.execute("SELECT DISTINCT category FROM articles")]
+        categories.extend(row["section"] for row in conn.execute("SELECT section FROM section_schedules"))
+    sections = list(STANDARD_SECTIONS)
+    for category in categories:
+        name = canonical_section(category)
+        if name not in sections and len(name) <= 100:
+            sections.append(name)
+    return sections
+
+
 def canonical_section(category):
     category = category.strip() or "Other News"
     return SECTION_ALIASES.get(category.casefold(), category)
@@ -294,6 +389,14 @@ def prioritize_language(entries, preferred):
     return sorted(entries, key=lambda entry: entry[0].language.casefold() != preferred)
 
 
+def tracked_instruments():
+    saved = read_checkpoint("inputs")
+    if saved is not None:
+        return json.loads(saved)["tracked"]
+    with db.connect() as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM instruments ORDER BY symbol")]
+
+
 def section_candidates(client, config, section, locations, seen_urls):
     """Collect fresh articles for an empty section from Gemini-recommended feeds and news search."""
     languages = language_order(config)
@@ -305,7 +408,12 @@ def section_candidates(client, config, section, locations, seen_urls):
         queries = [" OR ".join(f'"{place}"' for place in places)]
     else:
         topic = section
-        queries = [SECTION_QUERIES[section]]
+        queries = [SECTION_QUERIES.get(section, section)]
+    if section == "Finance":
+        instruments = tracked_instruments()
+        for offset in range(0, len(instruments), 4):
+            names = [item["name"].replace('"', " ").replace("\n", " ") for item in instruments[offset:offset + 4]]
+            queries.append(" OR ".join(f'"{name}"' for name in names))
     candidates = []
 
     def add(found, source, language):
@@ -326,17 +434,17 @@ def section_candidates(client, config, section, locations, seen_urls):
             if suggestion.kind != "feed" or not valid_url(suggestion.url):
                 continue
             try:
-                add(fetch_feed(suggestion.url, 5), suggestion.name, "")
+                add(cached_source(suggestion.url, "feed", 5), suggestion.name, "")
             except (requests.RequestException, ValueError) as exc:
                 log.warning("Recommended feed for %s failed: %s", section, exc)
-    except GenerationError as exc:
-        log.warning("Feed recommendations for %s failed: %s", section, exc)
-    except Exception:
-        log.exception("Feed recommendations for %s failed", section)
+    except TransientGenerationError:
+        raise
+    except GenerationError:
+        raise
     for language in languages:
         for query in queries:
             try:
-                add(fetch_feed(news_search_url(query, language), 8), "Google News", language)
+                add(cached_source(news_search_url(query, language), "feed", 8), "Google News", language)
             except (requests.RequestException, ValueError) as exc:
                 log.warning("News search for %s failed: %s", section, exc)
     return candidates
@@ -346,6 +454,7 @@ def fill_section(client, config, section, candidates):
     if not candidates:
         return []
     indexed = [{"index": i, **{k: v for k, v in item.items() if k != "image_url"}} for i, item in enumerate(candidates)]
+    tracked = tracked_instruments() if section == "Finance" else []
     response = generate_content(
         client, model=config["model"],
         contents=(
@@ -355,7 +464,8 @@ def fill_section(client, config, section, candidates):
             "language to that item's ISO 639-1 code; do not translate. Prefer "
             f"{language_order(config)[0]} items, falling back to English. Do not invent facts. "
             f"Each story must reference its source_index. Tone: {config['tone']}\nItems:\n"
-            + json.dumps(indexed, ensure_ascii=False)),
+            + json.dumps(indexed, ensure_ascii=False)
+            + (f"\nInclude relevant stories about these tracked companies and funds when supported by the items: {json.dumps(tracked, ensure_ascii=False)}" if tracked else "")),
         config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=Digest),
     )
     chosen, seen = [], set()
@@ -398,7 +508,7 @@ def explore_articles(client, config, existing_urls):
         seen_topics.add(topic.casefold())
         feed_url = news_search_url(topic, language_order(config)[0])
         try:
-            found = fetch_feed(feed_url, 5)
+            found = cached_source(feed_url, "feed", 5)
         except (requests.RequestException, ValueError) as exc:
             log.warning("Exploration feed failed for topic %s: %s", topic, exc)
             continue
@@ -434,14 +544,28 @@ def explore_articles(client, config, existing_urls):
     return selected
 
 
-def generate():
+def generation_inputs():
     config = db.settings()
-    key = os.environ.get("GEMINI_API_KEY") or config["gemini_api_key"]
-    if not key:
-        raise GenerationError("Configure a Gemini API key before generating.")
+    secret = config.pop("gemini_api_key")
+    saved = read_checkpoint("inputs")
+    if saved is not None:
+        snapshot = json.loads(saved)
+        snapshot["config"]["gemini_api_key"] = secret
+        return snapshot["config"], snapshot["feeds"], snapshot["locations"], snapshot["tracked"]
     with db.connect() as conn:
         feeds = [dict(row) for row in conn.execute("SELECT * FROM feeds WHERE enabled = 1")]
         locations = [dict(row) for row in conn.execute("SELECT * FROM locations ORDER BY id")]
+        tracked = [dict(row) for row in conn.execute("SELECT * FROM instruments ORDER BY symbol")]
+    write_checkpoint("inputs", json.dumps({"config": config, "feeds": feeds, "locations": locations, "tracked": tracked}))
+    config["gemini_api_key"] = secret
+    return config, feeds, locations, tracked
+
+
+def generate(target_date=None):
+    config, feeds, locations, tracked = generation_inputs()
+    key = os.environ.get("GEMINI_API_KEY") or config["gemini_api_key"]
+    if not key:
+        raise GenerationError("Configure a Gemini API key before generating.")
     if not feeds:
         raise GenerationError("No feeds are enabled. Add or enable a feed or webpage before generating.")
     items = []
@@ -449,7 +573,7 @@ def generate():
     empty_feeds = []
     for feed in feeds:
         try:
-            feed_items = fetch_source(feed["url"], feed["kind"], int(config["articles_per_feed"]))
+            feed_items = cached_source(feed["url"], feed["kind"], int(config["articles_per_feed"]))
             if not feed_items:
                 empty_feeds.append(feed["name"])
             items.extend({**item, "source": feed["name"]} for item in feed_items)
@@ -483,13 +607,28 @@ def generate():
         "Each story must reference its original source_index. "
         f"Interests: {config['interests']}\nGeographic interests (prioritize relevant stories when available): "
         f"{json.dumps([location['name'] for location in locations])}\n"
+        f"Tracked companies and funds (include relevant stories when supported): {json.dumps(tracked, ensure_ascii=False)}\n"
         f"Tone: {config['tone']}\nItems:\n{json.dumps(indexed, ensure_ascii=False)}"
     )
-    client = genai.Client(api_key=key)
-    response = generate_content(
-        client, model=config["model"], contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=Digest),
-    )
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60000))
+    digest_key = checkpoint_key("digest", [config["model"], prompt, Digest.model_json_schema()])
+    model_checkpoint = checkpoint_key("gemini", [config["model"], prompt, Digest.__name__])
+    saved_response = read_checkpoint(model_checkpoint)
+    cached_digest = None
+    if saved_response is None and getattr(job_context, "job_id", None) is not None:
+        with db.connect() as conn:
+            cached_digest = conn.execute("SELECT content FROM digest_cache WHERE cache_key = ? AND created_at >= ?",
+                                         (digest_key, (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat())).fetchone()
+    if saved_response is not None:
+        response = SimpleNamespace(text=saved_response)
+    elif cached_digest:
+        response = SimpleNamespace(text=cached_digest["content"])
+        write_checkpoint(model_checkpoint, response.text)
+    else:
+        response = generate_content(
+            client, model=config["model"], contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=Digest),
+        )
     digest = Digest.model_validate_json(response.text)
     entries = []
     seen_indexes = set()
@@ -512,16 +651,15 @@ def generate():
     ranks = {index: rank for rank, index in enumerate(front, 1)} if valid_ranking else {}
     covered = {canonical_section(story.category) for story, _, _ in entries}
     filled = []
+    missing = []
     for section in STANDARD_SECTIONS:
-        if section in covered:
+        if section in covered and not (section == "Finance" and tracked):
             continue
-        try:
-            filled.extend(fill_section(client, config, section, section_candidates(
-                client, config, section, locations, seen_urls)))
-        except GenerationError as exc:
-            log.warning("Could not fill empty section %s: %s", section, exc)
-        except Exception:
-            log.exception("Could not fill empty section %s", section)
+        selected = fill_section(client, config, section, section_candidates(
+            client, config, section, locations, seen_urls))
+        filled.extend(selected)
+        if not selected and section not in covered:
+            missing.append(section)
     stories = [(story, item, ranks.get(index)) for story, item, index in entries]
     stories = sorted(stories, key=lambda entry: entry[0].language.casefold() != preferred)
     stories.extend(sorted(((story, item, None) for story, item in filled),
@@ -531,6 +669,8 @@ def generate():
     if config["exploration_enabled"] == "1":
         try:
             exploration = explore_articles(client, config, {item["url"] for _, item, _ in stories})
+        except TransientGenerationError:
+            raise
         except GenerationError as exc:
             log.warning("Exploration articles could not be generated: %s", exc)
             exploration_error = str(exc)
@@ -539,15 +679,19 @@ def generate():
             exploration_error = "Check server logs."
     forecasts = []
     weather_failures = []
+    today = target_date or datetime.now(timezone.utc).date().isoformat()
     for location in locations:
-        try:
-            forecast = weather.fetch_forecast(location)
-        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
-            log.warning("Weather unavailable for %s: %s", location["name"], exc)
+        if today != datetime.now(timezone.utc).date().isoformat():
             forecast = {"error": "Weather unavailable for this edition."}
             weather_failures.append(location["name"])
+        else:
+            try:
+                forecast = weather.fetch_forecast(location)
+            except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
+                log.warning("Weather unavailable for %s: %s", location["name"], exc)
+                forecast = {"error": "Weather unavailable for this edition."}
+                weather_failures.append(location["name"])
         forecasts.append((location["id"], location["name"], json.dumps(forecast)))
-    today = datetime.now(timezone.utc).date().isoformat()
     with db.connect() as conn:
         conn.execute("DELETE FROM editions WHERE date = ?", (today,))
         edition_id = conn.execute(
@@ -555,48 +699,160 @@ def generate():
             (today, config["title"], digest.intro, datetime.now(timezone.utc).isoformat()),
         ).lastrowid
         conn.executemany(
-            "INSERT INTO articles (edition_id, category, title, summary, why_it_matters, source_name, source_url, image_url, source_description, front_rank, language) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO articles (edition_id, category, title, summary, why_it_matters, source_name, source_url, image_url, source_description, front_rank, language, source_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [(edition_id, s.category, s.title, s.summary, s.why_it_matters,
               item["source"], item["url"],
               item.get("image_url", "") if valid_url(item.get("image_url", "")) else "",
-              item.get("description", ""), rank, (s.language or item.get("language", "")).casefold())
+              item.get("description", ""), rank, (s.language or item.get("language", "")).casefold(), item.get("source_date", ""))
              for s, item, rank in stories],
         )
         conn.executemany(
             """INSERT INTO exploration_articles
-               (edition_id, topic, title, summary, why_it_matters, source_url, feed_name, feed_url, image_url, source_description)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (edition_id, topic, title, summary, why_it_matters, source_url, feed_name, feed_url, image_url, source_description, source_date)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [(edition_id, item["topic"], story.title, story.summary, story.why_it_matters,
               item["url"], "Google News: " + item["topic"], item["feed_url"],
               item.get("image_url", "") if valid_url(item.get("image_url", "")) else "",
-              item.get("description", "")) for story, item in exploration],
+              item.get("description", ""), item.get("source_date", "")) for story, item in exploration],
         )
         conn.executemany("INSERT INTO edition_weather VALUES (?, ?, ?, ?)",
                          [(edition_id, location_id, name, forecast) for location_id, name, forecast in forecasts])
+        if getattr(job_context, "job_id", None) is not None and valid_ranking:
+            now = datetime.now(timezone.utc)
+            conn.execute("DELETE FROM digest_cache WHERE created_at < ?", ((now - timedelta(minutes=15)).isoformat(),))
+            conn.execute("INSERT OR REPLACE INTO digest_cache VALUES (?, ?, ?)", (digest_key, now.isoformat(), response.text))
     return (f"Published {len(stories)} stories for {today}."
             + (" Some feeds could not be fetched: " + ", ".join(failures) if failures else "")
             + (" Exploration failed: " + exploration_error if exploration_error else "")
             + (" Weather unavailable for: " + ", ".join(weather_failures) if weather_failures else "")
+            + (" No suitable stories found for: " + ", ".join(missing) if missing else "")
             + (" Front-page ranking unavailable; showing stories in publication order." if not valid_ranking else ""))
 
 
-def run_generation():
+def generate_section(section, target_date):
+    if section not in available_sections():
+        raise GenerationError("Unknown section.")
+    config, feeds, locations, _tracked = generation_inputs()
+    key = os.environ.get("GEMINI_API_KEY") or config["gemini_api_key"]
+    if not key:
+        raise GenerationError("Configure a Gemini API key before generating.")
+    with db.connect() as conn:
+        edition = conn.execute("SELECT id FROM editions WHERE date = ?", (target_date,)).fetchone()
+        existing = [dict(row) for row in conn.execute(
+            "SELECT category, source_url FROM articles WHERE edition_id = ?", (edition["id"],))] if edition else []
+    seen = {row["source_url"] for row in existing if canonical_section(row["category"]) != section}
+    candidates = []
+    for feed in feeds:
+        try:
+            for item in cached_source(feed["url"], feed["kind"], int(config["articles_per_feed"])):
+                if item["url"] not in seen:
+                    seen.add(item["url"])
+                    candidates.append({**item, "source": feed["name"]})
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("Source %s failed while generating %s: %s", feed["name"], section, exc)
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60000))
+    candidates.extend(section_candidates(client, config, section, locations, seen))
+    selected = fill_section(client, config, section, candidates)
+    if not selected:
+        raise GenerationError(f"No suitable stories were found for {section}; the previous section was kept.")
+    now = datetime.now(timezone.utc).isoformat()
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        edition = conn.execute("SELECT id FROM editions WHERE date = ?", (target_date,)).fetchone()
+        if edition:
+            edition_id = edition["id"]
+            old = conn.execute("SELECT id, category FROM articles WHERE edition_id = ?", (edition_id,)).fetchall()
+            conn.executemany("DELETE FROM articles WHERE id = ?",
+                             [(row["id"],) for row in old if canonical_section(row["category"]) == section])
+            conn.execute("UPDATE articles SET front_rank = NULL WHERE edition_id = ?", (edition_id,))
+            conn.execute("DELETE FROM reader_content WHERE edition_id = ?", (edition_id,))
+            conn.execute("UPDATE editions SET created_at = ? WHERE id = ?", (now, edition_id))
+        else:
+            edition_id = conn.execute("INSERT INTO editions (date, title, intro, created_at) VALUES (?, ?, ?, ?)",
+                                      (target_date, config["title"], "Your selected sections.", now)).lastrowid
+        conn.executemany(
+            """INSERT INTO articles (edition_id, category, title, summary, why_it_matters, source_name, source_url,
+               image_url, source_description, language, source_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [(edition_id, section, story.title, story.summary, story.why_it_matters, item["source"], item["url"],
+              item.get("image_url", "") if valid_url(item.get("image_url", "")) else "",
+              item.get("description", ""), (story.language or item.get("language", "")).casefold(),
+              item.get("source_date", "")) for story, item in selected])
+    return f"Published {len(selected)} stories in {section} for {target_date}."
+
+
+def run_generation(job):
+    job_context.job_id = job["id"]
     try:
-        status["message"] = generate()
+        status["message"] = (generate_section(job["section"], job["edition_date"]) if job["section"]
+                             else generate(job["edition_date"]))
+        with db.connect() as conn:
+            conn.execute("UPDATE generation_jobs SET state = 'done', message = ? WHERE id = ?",
+                         (status["message"], job["id"]))
+            conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job["id"],))
+    except TransientGenerationError as exc:
+        now = datetime.now(timezone.utc)
+        attempts = job["attempts"] + 1
+        delay = min(60, 5 * (2 ** min(attempts - 1, 4)))
+        next_at = now + timedelta(minutes=delay)
+        status["message"] = f"{exc} Automatic retry at {next_at:%Y-%m-%d %H:%M} UTC."
+        with db.connect() as conn:
+            conn.execute("UPDATE generation_jobs SET state = 'retry', next_at = ?, attempts = ?, message = ? WHERE id = ?",
+                         (next_at.isoformat(), attempts, status["message"], job["id"]))
+        log.warning("Generation deferred: %s", status["message"])
     except GenerationError as exc:
         log.warning("Edition generation could not proceed: %s", exc)
         status["message"] = str(exc)
+        with db.connect() as conn:
+            conn.execute("UPDATE generation_jobs SET state = 'failed', message = ? WHERE id = ?", (str(exc), job["id"]))
+            conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job["id"],))
     except Exception:
         log.exception("Edition generation failed")
         status["message"] = "Generation failed. Check your settings, feeds and server logs."
+        with db.connect() as conn:
+            conn.execute("UPDATE generation_jobs SET state = 'failed', message = ? WHERE id = ?",
+                         (status["message"], job["id"]))
+            conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job["id"],))
     finally:
+        job_context.job_id = None
         status["running"] = False
         lock.release()
 
 
-def start_generation():
+def start_generation(section=""):
+    if section and section not in available_sections():
+        return False
+    now = datetime.now(timezone.utc)
+    with db.connect() as conn:
+        conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
+                        VALUES (?, ?, 'queued', ?)""", (section, now.date().isoformat(), now.isoformat()))
+    dispatch_generation()
+    return True
+
+
+def dispatch_generation():
     if not lock.acquire(blocking=False):
         return False
-    status.update(running=True, message="Generation in progress…")
-    threading.Thread(target=run_generation, daemon=True).start()
-    return True
+    job = None
+    try:
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            job = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'retry')
+                                  ORDER BY id LIMIT 1""").fetchone()
+            if not job or job["next_at"] > datetime.now(timezone.utc).isoformat():
+                lock.release()
+                return False
+            conn.execute("UPDATE generation_jobs SET state = 'running' WHERE id = ?", (job["id"],))
+        status.update(running=True, message=f"Generating {job['section'] or 'the full edition'}…")
+        threading.Thread(target=run_generation, args=(dict(job),), daemon=True).start()
+        return True
+    except Exception:
+        if job:
+            with db.connect() as conn:
+                conn.execute("UPDATE generation_jobs SET state = 'queued' WHERE id = ? AND state = 'running'", (job["id"],))
+        lock.release()
+        raise
+
+
+def recover_generation():
+    with db.connect() as conn:
+        conn.execute("UPDATE generation_jobs SET state = 'queued' WHERE state = 'running'")

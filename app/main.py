@@ -21,14 +21,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 
-from . import db, reader, services, weather
+from . import db, finance, reader, services, weather
 
 BASE = Path(__file__).parent
 log = logging.getLogger(__name__)
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 scheduler = BackgroundScheduler(timezone="UTC")
 TABLES = ("feeds", "settings", "editions", "articles", "exploration_articles", "exploration_feedback",
-          "locations", "edition_weather", "reader_content")
+          "locations", "edition_weather", "reader_content", "instruments", "section_schedules")
 COLUMNS = {
     "feeds": ("id", "name", "url", "kind", "enabled"),
     "settings": ("key", "value"),
@@ -39,6 +39,8 @@ COLUMNS = {
     "locations": ("id", "name", "latitude", "longitude"),
     "edition_weather": ("edition_id", "location_id", "location_name", "forecast"),
     "reader_content": ("edition_id", "content_key", "content"),
+    "instruments": ("symbol", "name"),
+    "section_schedules": ("section", "schedule", "enabled"),
 }
 SEARCH_QUERIES = {}
 for name, columns in COLUMNS.items():
@@ -65,11 +67,24 @@ def newspaper_sections(articles):
 def schedule_job():
     hour, minute = map(int, db.settings()["schedule"].split(":"))
     scheduler.add_job(services.start_generation, "cron", hour=hour, minute=minute, id="daily", replace_existing=True)
+    scheduler.add_job(services.dispatch_generation, "interval", seconds=10, id="dispatch", replace_existing=True)
+    with db.connect() as conn:
+        schedules = {row["section"]: dict(row) for row in conn.execute("SELECT * FROM section_schedules")}
+    for section in services.available_sections():
+        job_id = "section:" + section
+        saved = schedules.get(section)
+        if saved and saved["enabled"]:
+            hour, minute = map(int, saved["schedule"].split(":"))
+            scheduler.add_job(services.start_generation, "cron", hour=hour, minute=minute,
+                              args=[section], id=job_id, replace_existing=True)
+        elif scheduler.get_job(job_id):
+            scheduler.remove_job(job_id)
 
 
 @asynccontextmanager
 async def lifespan(app):
     db.initialize()
+    services.recover_generation()
     schedule_job()
     scheduler.start()
     yield
@@ -110,13 +125,19 @@ async def protect_admin(request, call_next):
 def render(request, name, **context):
     with db.connect() as conn:
         locations = conn.execute("SELECT * FROM locations ORDER BY id").fetchall()
+        instruments = conn.execute("SELECT * FROM instruments ORDER BY symbol").fetchall()
         discovery_articles = conn.execute(
             """SELECT a.*, f.interested, EXISTS(SELECT 1 FROM feeds WHERE url = a.feed_url) AS followed
                FROM exploration_articles a LEFT JOIN exploration_feedback f ON a.source_url = f.source_url
                JOIN editions e ON e.id = a.edition_id ORDER BY e.date DESC, a.id DESC LIMIT 20"""
         ).fetchall() if name == "admin.html" else []
+        jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
+                               OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall() if name == "admin.html" else []
+        schedules = {row["section"]: dict(row) for row in conn.execute("SELECT * FROM section_schedules")} if name == "admin.html" else {}
     return templates.TemplateResponse(request=request, name=name, context={
-        "config": db.settings(), "locations": locations, "languages": reader.LANGUAGES, "discovery_articles": discovery_articles, **context})
+        "config": db.settings(), "locations": locations, "instruments": instruments,
+        "languages": reader.LANGUAGES, "discovery_articles": discovery_articles,
+        "jobs": jobs, "schedules": schedules, "standard_sections": services.available_sections(), **context})
 
 
 def redirect(message, error=False, path="/admin"):
@@ -129,6 +150,17 @@ def health():
     with db.connect() as conn:
         conn.execute("SELECT 1")
     return {"status": "ok"}
+
+
+@app.get("/finance/history")
+def finance_history(symbol: str, timeframe: str = "1y"):
+    try:
+        return {"symbol": symbol, "timeframe": timeframe, "prices": finance.history(symbol, timeframe)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except requests.RequestException as exc:
+        log.warning("Market data unavailable for %s: %s", symbol, exc)
+        raise HTTPException(503, "Market data is unavailable. Try again later.") from exc
 
 
 def edition_page(request, day=None, section=None):
@@ -221,8 +253,14 @@ def archive_section(request: Request, day: str, section: str):
 def admin(request: Request):
     with db.connect() as conn:
         feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
+        discovered = conn.execute("""SELECT s.*, EXISTS(SELECT 1 FROM feeds f WHERE f.url = s.url) AS added
+                                   FROM source_suggestions s ORDER BY rowid""").fetchall()
+        jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
+                               OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall()
+        schedules = {row["section"]: dict(row) for row in conn.execute("SELECT * FROM section_schedules")}
     return render(request, "admin.html", feeds=feeds, status=services.status,
-                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=None)
+                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=discovered,
+                  jobs=jobs, schedules=schedules, standard_sections=services.available_sections())
 
 
 @app.post("/admin/locations/search", response_class=HTMLResponse)
@@ -240,6 +278,30 @@ async def search_locations(request: Request):
         feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
     return render(request, "admin.html", feeds=feeds, status=services.status, discovered=None,
                   key_from_env=bool(os.environ.get("GEMINI_API_KEY")), location_matches=matches)
+
+
+@app.post("/admin/instruments")
+async def add_instrument(request: Request):
+    form = await request.form()
+    symbol = str(form.get("symbol", "")).strip().upper()
+    name = str(form.get("name", "")).strip()
+    if not finance.valid_symbol(symbol) or not name or len(name) > 100:
+        return redirect("Enter a valid ticker and a name of up to 100 characters.", True)
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM instruments WHERE symbol = ?", (symbol,)).fetchone():
+            return redirect("This ticker is already tracked.", True)
+        if conn.execute("SELECT COUNT(*) FROM instruments").fetchone()[0] >= 20:
+            return redirect("You can track up to 20 instruments.", True)
+        conn.execute("INSERT INTO instruments (symbol, name) VALUES (?, ?)", (symbol, name))
+    return redirect("Instrument added. Check its chart to verify the ticker.")
+
+
+@app.post("/admin/instruments/{symbol}/delete")
+def delete_instrument(symbol: str):
+    with db.connect() as conn:
+        conn.execute("DELETE FROM instruments WHERE symbol = ?", (symbol,))
+    return redirect("Instrument removed.")
 
 
 @app.post("/admin/locations")
@@ -283,6 +345,11 @@ def discover_sources(request: Request):
         discovered = []
         message = "Source discovery failed. Check your Gemini settings and server logs."
     with db.connect() as conn:
+        if discovered:
+            conn.execute("DELETE FROM source_suggestions")
+            conn.executemany("INSERT INTO source_suggestions (url, name, kind, reason) VALUES (:url, :name, :kind, :reason)", discovered)
+            discovered = conn.execute("""SELECT s.*, EXISTS(SELECT 1 FROM feeds f WHERE f.url = s.url) AS added
+                                       FROM source_suggestions s ORDER BY rowid""").fetchall()
         feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
     return render(request, "admin.html", feeds=feeds, status=services.status,
                   key_from_env=bool(os.environ.get("GEMINI_API_KEY")),
@@ -383,6 +450,8 @@ async def save_feed(request: Request):
             conn.execute("UPDATE feeds SET name = ?, url = ?, enabled = ?, kind = ? WHERE id = ?",
                          (name, url, int(bool(form.get("enabled"))), kind, int(feed_id)))
         else:
+            if conn.execute("SELECT 1 FROM feeds WHERE url = ?", (url,)).fetchone():
+                return redirect("This source is already in your source list.", True)
             conn.execute("INSERT INTO feeds (name, url, enabled, kind) VALUES (?, ?, ?, ?)",
                          (name, url, int(bool(form.get("enabled"))), kind))
     return redirect("Feed saved.")
@@ -433,9 +502,58 @@ def preview_feed(request: Request, feed_id: int):
 
 @app.post("/admin/generate")
 def generate_now():
-    if not services.start_generation():
-        return redirect("An edition is already being generated.", True)
-    return redirect("Generation started. This page will refresh while it runs.")
+    services.start_generation()
+    return redirect("Full edition queued. This page will refresh while it runs.")
+
+
+@app.post("/admin/sections/{section}/generate")
+def generate_section_now(section: str):
+    if not services.start_generation(section):
+        raise HTTPException(404, "Unknown section.")
+    return redirect(f"{section} generation queued.")
+
+
+@app.post("/admin/sections/generate")
+async def generate_section_form(request: Request):
+    form = await request.form()
+    return generate_section_now(str(form.get("section", "")))
+
+
+@app.post("/admin/jobs/{job_id}/cancel")
+def cancel_generation(job_id: int):
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        result = conn.execute("""UPDATE generation_jobs SET state = 'cancelled', message = 'Cancelled by admin.'
+                                 WHERE id = ? AND state IN ('queued', 'retry')""", (job_id,))
+        if not result.rowcount:
+            return redirect("Only queued or deferred jobs can be cancelled.", True)
+        conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job_id,))
+    services.dispatch_generation()
+    return redirect("Generation job cancelled.")
+
+
+@app.post("/admin/sections/{section}/schedule")
+async def save_section_schedule(request: Request, section: str):
+    if section not in services.available_sections():
+        raise HTTPException(404, "Unknown section.")
+    form = await request.form()
+    try:
+        hour, minute = map(int, str(form.get("schedule", "")).split(":"))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError()
+    except ValueError:
+        return redirect("Enter a valid UTC time.", True)
+    with db.connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO section_schedules VALUES (?, ?, ?)",
+                     (section, f"{hour:02d}:{minute:02d}", int(bool(form.get("enabled")))))
+    schedule_job()
+    return redirect(f"{section} schedule saved.")
+
+
+@app.post("/admin/sections/schedule")
+async def save_section_schedule_form(request: Request):
+    form = await request.form()
+    return await save_section_schedule(request, str(form.get("section", "")))
 
 
 @app.get("/admin/db", response_class=HTMLResponse)

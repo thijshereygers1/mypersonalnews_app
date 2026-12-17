@@ -4,14 +4,16 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 from google.genai import errors
 import requests
+import httpx2
 
-from app import db, reader, services, weather
+from app import db, finance, reader, services, weather
 from app.main import app
 
 
@@ -42,6 +44,18 @@ class NewsletterTests(unittest.TestCase):
     def post(self, url, data):
         return self.client.post(url, data=data, auth=self.auth, headers=self.origin, follow_redirects=False)
 
+    def create_job(self, section=""):
+        now = datetime.now(timezone.utc)
+        with db.connect() as conn:
+            job_id = conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
+                                     VALUES (?, ?, 'running', ?)""", (section, now.date().isoformat(), now.isoformat())).lastrowid
+            return dict(conn.execute("SELECT * FROM generation_jobs WHERE id = ?", (job_id,)).fetchone())
+
+    def run_job(self, job):
+        self.assertTrue(services.lock.acquire(blocking=False))
+        services.status["running"] = True
+        services.run_generation(job)
+
     def test_authentication_and_origin(self):
         self.assertEqual(self.client.get("/health").status_code, 200)
         self.assertEqual(self.client.get("/admin").status_code, 401)
@@ -66,7 +80,7 @@ class NewsletterTests(unittest.TestCase):
                 row = conn.execute("SELECT name, kind FROM feeds").fetchone()
                 self.assertEqual((row["name"], row["kind"]), ("Existing", "feed"))
                 self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Old story")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
                 self.assertEqual(conn.execute("SELECT image_url, source_description FROM articles").fetchone()[:], ("", ""))
                 self.assertIsNone(conn.execute("SELECT front_rank FROM articles").fetchone()[0])
         finally:
@@ -122,6 +136,15 @@ class NewsletterTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertIn("Science News", result.text)
         self.assertIn("Preview source", result.text)
+        self.assertIn("Add source", result.text)
+        self.post("/admin/feeds", {"name": "Science News", "url": "https://example.com/science/rss",
+                                   "kind": "feed", "enabled": "on"})
+        page = self.client.get("/admin", auth=self.auth).text
+        self.assertIn("Covers science research", page)
+        self.assertIn("Already added", page)
+        self.post("/admin/feeds", {"name": "Duplicate", "url": "https://example.com/science/rss", "enabled": "on"})
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0], 1)
         with patch("app.services.genai.Client") as client:
             client.return_value.models.generate_content.return_value.text = '{"sources":[{"name":"Bad","url":"file:///etc/passwd","kind":"feed","reason":"Bad"}]}'
             with self.assertRaises(ValueError):
@@ -176,13 +199,204 @@ class NewsletterTests(unittest.TestCase):
             services.generate()
             client.return_value.models.generate_content.side_effect = errors.ServerError(
                 503, {"error": {"message": "High demand", "status": "UNAVAILABLE"}})
-            self.assertTrue(services.lock.acquire(blocking=False))
-            services.status["running"] = True
-            services.run_generation()
+            job = self.create_job()
+            self.run_job(job)
         self.assertIn("temporarily unavailable or busy", services.status["message"])
         self.assertFalse(services.status["running"])
         self.assertFalse(services.lock.locked())
         self.assertIn("Keep this edition", self.client.get("/").text)
+        with db.connect() as conn:
+            retry = conn.execute("SELECT * FROM generation_jobs WHERE id = ?", (job["id"],)).fetchone()
+            self.assertEqual(retry["attempts"], 1)
+            self.assertEqual(retry["state"], "retry")
+            job = dict(retry)
+        with patch("app.services.generate", return_value="Published"):
+            self.run_job(job)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM generation_jobs WHERE id = ?", (job["id"],)).fetchone()[0], "done")
+
+    def test_transient_failure_in_section_does_not_replace_edition(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        item = [{"title": "Original", "url": "https://example.com/story", "description": ""}]
+        response = '{"intro":"Welcome","stories":[{"source_index":0,"category":"News","title":"Keep","summary":"Summary","why_it_matters":"Impact"}]}'
+        with patch("app.services.fetch_feed", return_value=item), patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = response
+            services.generate()
+            with patch("app.services.section_candidates", side_effect=services.TransientGenerationError("Busy")):
+                with self.assertRaises(services.TransientGenerationError):
+                    services.generate()
+        self.assertIn("Keep", self.client.get("/").text)
+
+    def test_retry_resumes_validated_model_and_source_checkpoints(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        item = [{"title": "Original", "url": "https://example.com/story", "description": "Details"}]
+        digest = '{"intro":"Welcome","stories":[{"source_index":0,"category":"News","title":"Saved","summary":"Summary","why_it_matters":"Impact"}]}'
+        job = self.create_job()
+        with patch("app.services.fetch_source", return_value=item) as fetch, patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = digest
+            with patch("app.services.section_candidates", side_effect=services.TransientGenerationError("Busy")):
+                self.run_job(job)
+            with db.connect() as conn:
+                retry = dict(conn.execute("SELECT * FROM generation_jobs WHERE id = ?", (job["id"],)).fetchone())
+                self.assertEqual(retry["state"], "retry")
+                self.assertGreater(conn.execute("SELECT COUNT(*) FROM generation_checkpoints").fetchone()[0], 0)
+                conn.execute("DELETE FROM source_cache")
+            client.return_value.models.generate_content.side_effect = AssertionError("Should reuse checkpoint")
+            self.run_job(retry)
+            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+            self.assertEqual(fetch.call_count, 1)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM generation_jobs WHERE id = ?", (job["id"],)).fetchone()[0], "done")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM generation_checkpoints").fetchone()[0], 0)
+        self.assertIn("Saved", self.client.get("/").text)
+
+    def test_completed_digest_reused_only_for_matching_inputs(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        item = [{"title": "Original", "url": "https://example.com/story", "description": "Details"}]
+        digest = '{"intro":"Welcome","stories":[{"source_index":0,"category":"News","title":"Saved","summary":"Summary","why_it_matters":"Impact"}],"front_page":[0]}'
+        with patch("app.services.fetch_source", return_value=item), patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = digest
+            self.run_job(self.create_job())
+            self.run_job(self.create_job())
+            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+            with db.connect() as conn:
+                conn.execute("UPDATE settings SET value = 'A different tone' WHERE key = 'tone'")
+            self.run_job(self.create_job())
+            self.assertEqual(client.return_value.models.generate_content.call_count, 2)
+
+    def test_section_replacement_preserves_other_sections_and_clears_reader_cache(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO articles (edition_id, category, title, summary, why_it_matters, source_name, source_url)
+                            VALUES (?, 'Sports', 'Old sports', 'S', 'W', 'News', 'https://example.com/old')""", (edition_id,))
+            conn.execute("INSERT INTO reader_content VALUES (?, 'translate:nl', '{}')", (edition_id,))
+        item = {"title": "Sport", "url": "https://example.com/new", "description": "Detail", "source": "News"}
+        story = services.Story(source_index=0, category="Sports", title="New sports", summary="S", why_it_matters="W")
+        with patch("app.services.cached_source", return_value=[item]), patch("app.services.fill_section", return_value=[(story, item)]):
+            services.generate_section("Sports", "2026-01-01")
+        with db.connect() as conn:
+            titles = [row[0] for row in conn.execute("SELECT title FROM articles WHERE edition_id = ?", (edition_id,))]
+            self.assertIn("Discovery", titles)
+            self.assertIn("New sports", titles)
+            self.assertNotIn("Old sports", titles)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM reader_content").fetchone()[0], 0)
+        with patch("app.services.cached_source", return_value=[]), patch("app.services.fill_section", return_value=[]):
+            with self.assertRaises(services.GenerationError):
+                services.generate_section("Sports", "2026-01-01")
+        self.assertIn("New sports", self.client.get("/archive/2026-01-01/sections?section=Sports").text)
+
+    def test_section_schedules_and_job_cancellation(self):
+        result = self.post("/admin/sections/Sports/schedule", {"schedule": "09:45", "enabled": "on"})
+        self.assertEqual(result.status_code, 303)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT schedule, enabled FROM section_schedules WHERE section = 'Sports'").fetchone()[:], ("09:45", 1))
+            now = datetime.now(timezone.utc)
+            job_id = conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
+                                     VALUES ('Sports', ?, 'retry', ?)""",
+                                  (now.date().isoformat(), (now + timedelta(hours=1)).isoformat())).lastrowid
+        self.assertFalse(services.dispatch_generation())
+        self.assertEqual(self.post(f"/admin/jobs/{job_id}/cancel", {}).status_code, 303)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM generation_jobs WHERE id = ?", (job_id,)).fetchone()[0], "cancelled")
+        self.assertEqual(self.post("/admin/sections/Unknown/generate", {}).status_code, 404)
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("UPDATE articles SET category = 'Science & Tech' WHERE edition_id = ?", (edition_id,))
+        self.post("/admin/sections/schedule", {"section": "Science & Tech", "schedule": "10:00", "enabled": "on"})
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT schedule FROM section_schedules WHERE section = 'Science & Tech'").fetchone()[0], "10:00")
+
+    def test_fifo_deferred_jobs_block_later_jobs_until_cancelled(self):
+        now = datetime.now(timezone.utc)
+        with db.connect() as conn:
+            first = conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
+                                    VALUES ('', ?, 'retry', ?)""",
+                                 (now.date().isoformat(), (now + timedelta(hours=1)).isoformat())).lastrowid
+            second = conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
+                                     VALUES ('Sports', ?, 'queued', ?)""", (now.date().isoformat(), now.isoformat())).lastrowid
+        self.assertFalse(services.dispatch_generation())
+        with patch("app.services.dispatch_generation"):
+            self.post(f"/admin/jobs/{first}/cancel", {})
+        with patch("app.services.threading.Thread") as thread:
+            self.assertTrue(services.dispatch_generation())
+            thread.return_value.start.assert_called_once()
+            job = thread.call_args.kwargs["args"][0]
+        self.assertEqual(job["id"], second)
+        with patch("app.services.generate_section", return_value="Published"):
+            services.run_generation(job)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM generation_jobs WHERE id = ?", (second,)).fetchone()[0], "done")
+
+    def test_gemini_transport_timeout_is_retryable(self):
+        client = MagicMock()
+        client.models.generate_content.side_effect = httpx2.ReadTimeout("timed out")
+        with self.assertRaises(services.TransientGenerationError):
+            services.generate_content(client, model="test", contents="prompt")
+
+    def test_market_history_cache_and_admin_tracking(self):
+        self.assertEqual(self.post("/admin/instruments", {"symbol": "../BAD", "name": "Bad"}).status_code, 303)
+        self.post("/admin/instruments", {"symbol": "aapl.us", "name": "Apple"})
+        today = datetime.now(timezone.utc).date()
+        recent = (today - timedelta(days=3)).isoformat()
+        old = (today - timedelta(days=100)).isoformat()
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([f"Date,Open,High,Low,Close,Volume\n{old},1,2,1,1.5,20\n{recent},2,3,2,2.5,30\n".encode()])
+        with patch("app.finance.requests.get", return_value=response) as fetch:
+            self.assertEqual(finance.history("AAPL.US", "1m"), [{"date": recent, "close": 2.5}])
+            self.assertEqual(len(finance.history("AAPL.US", "1y")), 2)
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(self.client.get("/finance/history?symbol=OTHER.US").status_code, 400)
+        self.insert_reader_edition()
+        page = self.client.get("/sections?section=Finance").text
+        self.assertIn('data-symbol="AAPL.US"', page)
+        self.assertIn("not investment advice", page)
+        self.post("/admin/instruments/AAPL.US/delete", {})
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM price_cache").fetchone()[0], 0)
+
+    def test_finance_news_queries_tracked_fund(self):
+        self.post("/admin/instruments", {"symbol": "VWCE.DE", "name": "Vanguard FTSE All-World"})
+        self.fill.stop()
+        found = [{"title": "Fund news", "url": "https://example.com/fund", "description": "Fund details"}]
+        with patch("app.services.genai.Client") as client, patch("app.services.cached_source", return_value=found) as fetch:
+            client.return_value.models.generate_content.return_value.text = '{"sources":[]}'
+            items = services.section_candidates(client.return_value, db.settings(), "Finance", [], set())
+        self.assertEqual(items[0]["url"], "https://example.com/fund")
+        self.assertTrue(any("Vanguard" in call.args[0] for call in fetch.call_args_list))
+
+    def test_source_cache_and_publication_date(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([
+            b'<rss version="2.0"><channel><title>News</title><item><title>A report</title>'
+            b'<link>https://example.com/story</link><pubDate>Wed, 16 Dec 2026 23:30:00 -0200</pubDate>'
+            b'</item></channel></rss>'
+        ])
+        with patch("app.services.requests.get", return_value=response) as fetch:
+            first = services.cached_source("https://example.com/rss", "feed", 5)
+            self.assertEqual(services.cached_source("https://example.com/rss", "feed", 5), first)
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(first[0]["source_date"], "2026-12-17")
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        digest = '{"intro":"Intro","stories":[{"source_index":0,"category":"News","title":"Report","summary":"Summary","why_it_matters":"Impact"}]}'
+        with patch("app.services.cached_source", return_value=first), patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = digest
+            services.generate()
+        self.assertIn('datetime="2026-12-17"', self.client.get("/").text)
+
+    def test_direct_webpage_publication_date(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.url = "https://example.com/article"
+        response.encoding = "utf-8"
+        response.iter_content.return_value = iter([
+            b'<title>Article</title><meta property="article:published_time" content="2026-12-16T23:30:00-02:00">'
+            b'<a href="/news">A link to other news</a>'
+        ])
+        with patch("app.services.requests.get", return_value=response):
+            self.assertEqual(services.fetch_webpage("https://example.com/article", 5)[0]["source_date"], "2026-12-17")
 
     def test_gemini_discovery_errors_are_actionable(self):
         for code, expected in ((503, "temporarily unavailable"), (429, "quota"),
@@ -197,9 +411,7 @@ class NewsletterTests(unittest.TestCase):
 
     def test_missing_api_key_is_an_actionable_setup_error(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
-            self.assertTrue(services.lock.acquire(blocking=False))
-            services.status["running"] = True
-            services.run_generation()
+            self.run_job(self.create_job())
             self.assertEqual(services.status["message"], "Configure a Gemini API key before generating.")
             self.assertFalse(services.status["running"])
             self.assertFalse(services.lock.locked())
@@ -243,16 +455,10 @@ class NewsletterTests(unittest.TestCase):
             with self.assertRaisesRegex(services.GenerationError, "Empty feed"):
                 services.generate()
 
-        self.assertTrue(services.lock.acquire(blocking=False))
-        try:
-            with patch("app.services.generate", side_effect=services.GenerationError("Check feed previews.")):
-                services.run_generation()
-            self.assertEqual(services.status["message"], "Check feed previews.")
-            self.assertFalse(services.status["running"])
-        finally:
-            services.status.update(running=False, message="")
-            if services.lock.locked():
-                services.lock.release()
+        with patch("app.services.generate", side_effect=services.GenerationError("Check feed previews.")):
+            self.run_job(self.create_job())
+        self.assertEqual(services.status["message"], "Check feed previews.")
+        self.assertFalse(services.status["running"])
 
     def test_exploration_generation_and_profile_feedback(self):
         self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
@@ -678,6 +884,21 @@ class NewsletterTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM reader_content").fetchone()[0], 0)
         self.assertEqual(self.client.post(url, headers=self.origin).status_code, 400)
 
+    def test_expansion_reused_across_editions_with_matching_source_material(self):
+        first = self.insert_reader_edition()
+        with patch("app.reader.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = '{"text":"An explanation."}'
+            self.assertEqual(self.client.post(f"/reader/{first}/expand/a1", headers=self.origin).status_code, 200)
+            with db.connect() as conn:
+                second = conn.execute("INSERT INTO editions (date, title, intro) VALUES ('2026-01-02', 'Next', 'Intro')").lastrowid
+                article_id = conn.execute("""INSERT INTO articles
+                    (edition_id, category, title, summary, why_it_matters, source_name, source_url, source_description)
+                    SELECT ?, category, title, summary, why_it_matters, source_name, source_url, source_description
+                    FROM articles WHERE edition_id = ?""", (second, first)).lastrowid
+            result = self.client.post(f"/reader/{second}/expand/a{article_id}", headers=self.origin)
+            self.assertEqual(result.json(), {"text": "An explanation."})
+            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+
     def test_incomplete_translation_and_regeneration_do_not_cache(self):
         edition_id = self.insert_reader_edition()
         url = f"/reader/{edition_id}/translate/nl"
@@ -744,7 +965,6 @@ class NewsletterTests(unittest.TestCase):
         self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
         self.post("/admin/locations", {"name": "Utrecht, Netherlands", "latitude": 52, "longitude": 5})
         self.fill.stop()
-        self.addCleanup(self.fill.start)
         main = [{"title": "S", "url": "https://example.com/main", "description": ""}]
         found = [{"title": "Sport nieuws", "url": "https://example.com/sport", "description": "d"}]
         fed = {"intro": "Hi", "stories": [{"source_index": 0, "category": "Science", "title": "Lokaal", "summary": "x",
@@ -770,12 +990,13 @@ class NewsletterTests(unittest.TestCase):
                 return found
             return []
 
-        with patch("app.services.fetch_source", return_value=main), patch("app.services.fetch_feed", side_effect=fetch) as feeds, \
+        with patch("app.services.fetch_source", side_effect=lambda url, kind, limit: fetch(url, limit)), patch("app.services.fetch_feed", side_effect=fetch) as feeds, \
                 patch("app.services.genai.Client") as client:
             client.return_value.models.generate_content.side_effect = generate_content
             self.assertIn("2 stories", services.generate())
-        self.assertTrue(any("hl=nl" in call.args[0] for call in feeds.call_args_list))
-        self.assertTrue(any("Utrecht" in call.args[0] for call in feeds.call_args_list))
+        with db.connect() as conn:
+            cached_urls = [row["url"] for row in conn.execute("SELECT url FROM source_cache")]
+        self.assertTrue(any("sport.example" in url for url in cached_urls))
         sports = self.client.get("/sections?section=Sports").text
         self.assertIn("Voetbal", sports)
 

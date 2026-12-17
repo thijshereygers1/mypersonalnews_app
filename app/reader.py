@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 from google import genai
 from google.genai import types
@@ -105,18 +106,27 @@ def content(edition_id, kind, value, language="original", version=""):
                 prompt += f"\nWrite the explanation in language code {language} ({LANGUAGES[language]})."
             schema = Expansion
         config = db.settings()
-        key = os.environ.get("GEMINI_API_KEY") or config["gemini_api_key"]
-        if not key:
-            raise ReaderError("Translation and expansion require a configured Gemini API key.")
-        if time.monotonic() - last_request < 5:
-            raise ReaderError("Please wait five seconds between new reader requests.")
-        last_request = time.monotonic()
-        response = services.generate_content(
-            genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60000)),
-            model=config["model"], contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=schema),
-        )
-        result = schema.model_validate_json(response.text).model_dump()
+        shared_key = services.checkpoint_key("expansion", [config["model"], prompt]) if kind == "expand" else None
+        cached_result = None
+        if shared_key:
+            with db.connect() as conn:
+                cached_result = conn.execute("SELECT content FROM expansion_cache WHERE cache_key = ? AND created_at >= ?",
+                                             (shared_key, (datetime.now(timezone.utc) - timedelta(days=30)).isoformat())).fetchone()
+        if cached_result:
+            result = Expansion.model_validate_json(cached_result["content"]).model_dump()
+        else:
+            key = os.environ.get("GEMINI_API_KEY") or config["gemini_api_key"]
+            if not key:
+                raise ReaderError("Translation and expansion require a configured Gemini API key.")
+            if time.monotonic() - last_request < 5:
+                raise ReaderError("Please wait five seconds between new reader requests.")
+            last_request = time.monotonic()
+            response = services.generate_content(
+                genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60000)),
+                model=config["model"], contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=schema),
+            )
+            result = schema.model_validate_json(response.text).model_dump()
         if kind == "translate":
             keys = [story["key"] for story in result["stories"]]
             if len(keys) != len(stories) or set(keys) != {story["key"] for story in stories}:
@@ -129,6 +139,11 @@ def content(edition_id, kind, value, language="original", version=""):
                 raise ReaderError("The edition changed. Reload the page before trying again.")
             conn.execute("INSERT OR REPLACE INTO reader_content VALUES (?, ?, ?)",
                          (edition_id, cache_key, json.dumps(result)))
+            if shared_key and not cached_result:
+                now = datetime.now(timezone.utc)
+                conn.execute("DELETE FROM expansion_cache WHERE created_at < ?", ((now - timedelta(days=30)).isoformat(),))
+                conn.execute("INSERT OR REPLACE INTO expansion_cache VALUES (?, ?, ?)",
+                             (shared_key, now.isoformat(), json.dumps(result)))
         return result
     finally:
         content_lock.release()

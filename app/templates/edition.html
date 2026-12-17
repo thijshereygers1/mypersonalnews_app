@@ -6,6 +6,7 @@
 <figure><img src="{{ story.image_url }}" alt="" loading="lazy" referrerpolicy="no-referrer"><figcaption>Image via {{ story.source_name if prefix == "a" else "Google News" }}</figcaption></figure>
 {% endif %}
 <h3 data-field="title">{{ story.title }}</h3>
+{% if story.source_date %}<p class="source-date">Source published: <time datetime="{{ story.source_date }}">{{ story.source_date }}</time></p>{% endif %}
 <p data-field="summary">{{ story.summary }}</p>
 <p class="impact"><strong>Why it matters:</strong> <span data-field="why_it_matters">{{ story.why_it_matters }}</span></p>
 <div class="story-actions">
@@ -27,6 +28,20 @@
 {% elif story.interested %}<p class="discovery-feedback">Feedback: interesting</p>{% else %}<p class="discovery-feedback">Feedback: not interesting</p>{% endif %}
 {% endif %}
 </article>
+{% endmacro %}
+{% macro market() %}
+{% if instruments %}
+<div class="market-tracking"><h3>Tracked stocks and ETFs</h3>
+<p>Daily closing prices from Stooq; delayed and not investment advice. Charts show current available history, not an archived edition snapshot. Currency depends on the exchange.</p>
+{% for instrument in instruments %}<div class="market-chart" data-symbol="{{ instrument.symbol }}">
+<h4>{{ instrument.name }} · {{ instrument.symbol }}</h4>
+<label>Timeframe <select class="market-timeframe"><option value="1m">1 month</option><option value="3m">3 months</option><option value="6m">6 months</option><option value="1y" selected>1 year</option><option value="5y">5 years</option></select></label>
+<p class="market-status" role="status">Loading prices…</p>
+<svg class="market-graph" viewBox="0 0 600 180" role="img" aria-label="Daily closing price history" hidden><polyline fill="none" stroke="currentColor" stroke-width="2"></polyline><circle class="market-single" cx="300" cy="170" r="4" fill="currentColor" hidden></circle></svg>
+<p class="market-range"></p></div>{% endfor %}
+<p><small>Data: <a href="https://stooq.com/" target="_blank" rel="noopener noreferrer">Stooq</a>. A ticker may have no available history. Not all prices are adjusted for corporate actions.</small></p>
+<noscript>Enable JavaScript to load price charts.</noscript></div>
+{% endif %}
 {% endmacro %}
 {% block content %}
 <div class="newspaper" {% if edition %}data-edition="{{ edition.id }}" data-version="{{ edition.created_at }}"{% endif %}>
@@ -52,6 +67,7 @@
 <div id="edition-copy">
 {% if section %}
 <section class="news-section"><h2>{{ section }}</h2>
+{% if section == "Finance" %}{{ market() }}{% endif %}
 {% if sections[section] %}<div class="news-columns">{% for story in sections[section] %}{{ article(story, "a") }}{% endfor %}</div>
 {% else %}<p class="empty-section">No stories in this section in this edition.</p>{% endif %}
 </section>
@@ -120,8 +136,9 @@
 {% else %}
 <div class="masthead"><h1>Your daily newspaper</h1></div><p class="intro">No edition yet. Add a few feeds and generate your first newsletter in the <a href="/admin">admin portal</a>.</p>
 <nav class="section-nav" aria-label="Newspaper sections">{% for category in sections %}<a href="/sections?section={{ category|urlencode }}">{{ category }}</a>{% endfor %}</nav>
-{% if section %}<section class="news-section"><h2>{{ section }}</h2><p class="empty-section">No stories yet. Add relevant sources and generate an edition.</p></section>{% endif %}
+{% if section %}<section class="news-section"><h2>{{ section }}</h2>{% if section == "Finance" %}{{ market() }}{% endif %}<p class="empty-section">No stories yet. Add relevant sources and generate an edition.</p></section>{% endif %}
 {% endif %}
 </div>
 <script src="/static/reader.js" defer></script>
+<script src="/static/finance.js" defer></script>
 {% endblock %}

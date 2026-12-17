@@ -79,13 +79,51 @@ def initialize():
                 content_key TEXT NOT NULL, content TEXT NOT NULL,
                 PRIMARY KEY (edition_id, content_key)
             );
+            CREATE TABLE IF NOT EXISTS source_cache (
+                url TEXT NOT NULL, kind TEXT NOT NULL, item_limit INTEGER NOT NULL,
+                fetched_at TEXT NOT NULL, items TEXT NOT NULL,
+                PRIMARY KEY (url, kind, item_limit)
+            );
+            CREATE TABLE IF NOT EXISTS source_suggestions (
+                url TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS generation_retry (
+                id INTEGER PRIMARY KEY CHECK (id = 1), edition_date TEXT NOT NULL,
+                next_at TEXT NOT NULL, attempts INTEGER NOT NULL, message TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS instruments (
+                symbol TEXT PRIMARY KEY, name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS price_cache (
+                symbol TEXT PRIMARY KEY REFERENCES instruments(symbol) ON DELETE CASCADE,
+                fetched_at TEXT NOT NULL, prices TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS generation_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, section TEXT NOT NULL DEFAULT '',
+                edition_date TEXT NOT NULL, state TEXT NOT NULL, next_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS generation_checkpoints (
+                job_id INTEGER NOT NULL REFERENCES generation_jobs(id) ON DELETE CASCADE,
+                cache_key TEXT NOT NULL, content TEXT NOT NULL,
+                PRIMARY KEY (job_id, cache_key)
+            );
+            CREATE TABLE IF NOT EXISTS section_schedules (
+                section TEXT PRIMARY KEY, schedule TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS expansion_cache (
+                cache_key TEXT PRIMARY KEY, created_at TEXT NOT NULL, content TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS digest_cache (
+                cache_key TEXT PRIMARY KEY, created_at TEXT NOT NULL, content TEXT NOT NULL
+            );
         """)
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(feeds)")}
         if "kind" not in columns:
             conn.execute("ALTER TABLE feeds ADD COLUMN kind TEXT NOT NULL DEFAULT 'feed'")
         for table in ("articles", "exploration_articles"):
             columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-            for column in ("image_url", "source_description"):
+            for column in ("image_url", "source_description", "source_date"):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         if "front_rank" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
@@ -93,7 +131,10 @@ def initialize():
         if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN language TEXT NOT NULL DEFAULT ''")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
-        conn.execute("PRAGMA user_version = 6")
+        conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, attempts, message)
+                        SELECT '', edition_date, 'retry', next_at, attempts, message FROM generation_retry""")
+        conn.execute("DELETE FROM generation_retry")
+        conn.execute("PRAGMA user_version = 8")
 
 
 def settings():

@@ -20,6 +20,12 @@ The admin portal lets you configure the newsletter and manage feeds:
 
 Production-ready releases use `YYYY-MM-DD`; development releases use `YYYY-MM-DD-betaN`, starting at `beta1` and incrementing for each beta on that UTC date (`beta2`, `beta3`, and so on). The date is the release date. Keep release notes alongside each version and mark beta releases as pre-releases when publishing on GitHub.
 
+### 2026-12-17-beta7
+
+- Manage newsletter sections and topics from the admin portal, with independent daily schedules and ordered section/front-page generation.
+- View queued and recent generation jobs, review errors and cancel queued or deferred work; retries and checkpoints survive restarts.
+- Preserve existing editions and schedules when upgrading to the configurable section model, and retain preferred-language stories in front-page rankings.
+
 ### 2026-12-17-beta6
 
 - Preserve generation checkpoints and retry temporary Gemini failures through a durable queue; schedule or trigger sections individually.
@@ -81,7 +87,7 @@ An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.d
    chmod 600 .env
    ```
 
-2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`), `DATA_DIR` (host directory, default `./data`) and `APP_VERSION` (image tag, default `2026-12-17-beta6`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
+2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`), `DATA_DIR` (host directory, default `./data`) and `APP_VERSION` (image tag, default `2026-12-17-beta7`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
 3. Pull the selected image and start the app from the repository directory:
 
    ```sh
@@ -93,7 +99,7 @@ An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.d
 
 ## Install as a custom CasaOS app
 
-Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. The tag-publish workflow creates multi-architecture images at `ghcr.io/thijshereygers1/mypersonalnews_app`; choose a published tag such as `2026-12-17-beta6` in the image field to install that version.
+Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. The tag-publish workflow creates multi-architecture images at `ghcr.io/thijshereygers1/mypersonalnews_app`; choose a published tag such as `2026-12-17-beta7` in the image field to install that version.
 
 In the CasaOS dashboard, import the CasaOS-specific Compose file from:
 
@@ -103,7 +109,7 @@ https://raw.githubusercontent.com/thijshereygers1/mypersonalnews_app/main/docker
 
 This file uses literal image, port, and volume values because CasaOS's Compose importer does not resolve Docker Compose variable interpolation in those fields. The regular `docker-compose.yml` remains configurable with `.env` for Docker Compose users.
 
-1. Open **App Store → Custom Install** (the wording may vary by CasaOS version) and import the URL above. The template uses image tag `2026-12-17-beta6`; change the tag in CasaOS to select another published version.
+1. Open **App Store → Custom Install** (the wording may vary by CasaOS version) and import the URL above. The template uses image tag `2026-12-17-beta7`; change the tag in CasaOS to select another published version.
 2. Add a TCP port mapping: host `8080` to container `8080`. Choose a different unused host port if needed, and set the dashboard web UI port to that host port.
 3. Add a volume mapping: host `/DATA/AppData/daily-newsletter` to container `/data`. Ensure the host directory is writable by the container; this is where the database persists.
 4. The CasaOS template defaults to `ADMIN_USERNAME=admin` and `ADMIN_PASSWORD=admin`. Change the password to a long, unique value before installing, especially if the app will be reachable by other devices. Optionally set `GEMINI_API_KEY`, or enter the key later in the admin portal.

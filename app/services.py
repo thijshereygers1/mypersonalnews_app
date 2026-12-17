@@ -359,13 +359,17 @@ STORIES_PER_SECTION = 5
 def available_sections():
     with db.connect() as conn:
         categories = [row["category"] for row in conn.execute("SELECT DISTINCT category FROM articles")]
-        categories.extend(row["section"] for row in conn.execute("SELECT section FROM section_schedules"))
-    sections = list(STANDARD_SECTIONS)
-    for category in categories:
-        name = canonical_section(category)
-        if name not in sections and len(name) <= 100:
-            sections.append(name)
-    return sections
+        configured = list(conn.execute("SELECT section, active FROM section_schedules"))
+    active_sections = {row["section"] for row in configured if row["active"]}
+    inactive_sections = {row["section"].casefold() for row in configured if not row["active"]}
+    sections = []
+    seen = set()
+    for section in (*STANDARD_SECTIONS, *(canonical_section(category) for category in categories),
+                    *sorted(active_sections)):
+        if len(section) <= 100 and section.casefold() not in seen:
+            sections.append(section)
+            seen.add(section.casefold())
+    return [section for section in sections if section.casefold() not in inactive_sections]
 
 
 def canonical_section(category):

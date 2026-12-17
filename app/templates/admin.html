@@ -5,14 +5,15 @@
 {% if status.message %}<div class="banner" role="status">{{ status.message }}</div>{% endif %}
 {% if status.running %}<meta http-equiv="refresh" content="5">{% endif %}
 {% if standard_sections is defined %}
-<section class="panel"><h2>Section generation</h2><p>Generate one section without replacing the others, or schedule it daily in UTC. Jobs run in order, one at a time; deferred jobs retain completed work and hold later jobs until retried or cancelled.</p>
+<section class="panel"><h2>Section generation</h2><p>Add or remove sections, generate one without replacing the others, or schedule it daily in UTC. Jobs run in order, one at a time; deferred jobs retain completed work and hold later jobs until retried or cancelled.</p>
+<form method="post" action="/admin/sections/add" class="actions"><label>New section <input name="section" maxlength="100" required></label><button>Add section</button></form>
 {% for section in standard_sections %}{% set saved = schedules.get(section, {}) %}
 <div class="list-item"><h3>{{ section }}</h3>
 <form method="post" action="/admin/sections/generate"><input type="hidden" name="section" value="{{ section }}"><button class="secondary">Generate {{ section }} now</button></form>
 <div class="actions">
 <label>Daily time (UTC) <input form="all-schedules" type="time" name="schedule_{{ section }}" value="{{ saved.get('schedule', '08:00') }}" required></label>
 <label class="check"><input form="all-schedules" type="checkbox" name="enabled_{{ section }}" {% if saved.get('enabled') %}checked{% endif %}> Enable daily run</label>
-</div></div>{% endfor %}
+</div><form method="post" action="/admin/sections/remove"><input type="hidden" name="section" value="{{ section }}"><button class="danger">Remove section</button></form></div>{% endfor %}
 <form id="all-schedules" method="post" action="/admin/sections/schedules"><button>Save all schedules</button></form>
 {% if jobs %}<h3>Recent generation jobs</h3>{% for job in jobs %}<div><p><strong>{{ job.section or "Full edition" }}</strong> · {{ job.edition_date }} · {{ job.state }}{% if job.state == "retry" %} · retry after {{ job.next_at }}{% endif %}{% if job.message %} · {{ job.message }}{% endif %}</p>{% if job.state in ("retry", "queued") %}<form method="post" action="/admin/jobs/{{ job.id }}/cancel"><button class="secondary">Cancel job</button></form>{% endif %}</div>{% endfor %}{% endif %}
 </section>{% endif %}

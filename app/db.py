@@ -109,7 +109,8 @@ def initialize():
                 PRIMARY KEY (job_id, cache_key)
             );
             CREATE TABLE IF NOT EXISTS section_schedules (
-                section TEXT PRIMARY KEY, schedule TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0
+                section TEXT PRIMARY KEY, schedule TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS expansion_cache (
                 cache_key TEXT PRIMARY KEY, created_at TEXT NOT NULL, content TEXT NOT NULL
@@ -130,11 +131,13 @@ def initialize():
             conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
         if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN language TEXT NOT NULL DEFAULT ''")
+        if "active" not in {row["name"] for row in conn.execute("PRAGMA table_info(section_schedules)")}:
+            conn.execute("ALTER TABLE section_schedules ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
         conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, attempts, message)
                         SELECT '', edition_date, 'retry', next_at, attempts, message FROM generation_retry""")
         conn.execute("DELETE FROM generation_retry")
-        conn.execute("PRAGMA user_version = 8")
+        conn.execute("PRAGMA user_version = 9")
 
 
 def settings():

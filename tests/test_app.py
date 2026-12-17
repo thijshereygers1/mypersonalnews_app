@@ -72,6 +72,8 @@ class NewsletterTests(unittest.TestCase):
             conn.execute("INSERT INTO editions (date, title, intro) VALUES ('2026-01-01', 'Previous edition', 'Intro')")
             conn.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, edition_id INTEGER NOT NULL REFERENCES editions(id) ON DELETE CASCADE, category TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, why_it_matters TEXT NOT NULL, source_name TEXT NOT NULL, source_url TEXT NOT NULL)")
             conn.execute("INSERT INTO articles VALUES (1, 1, 'Science', 'Old story', 'Summary', 'Impact', 'News', 'https://example.com/story')")
+            conn.execute("CREATE TABLE section_schedules (section TEXT PRIMARY KEY, schedule TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0)")
+            conn.execute("INSERT INTO section_schedules VALUES ('Sports', '09:00', 1)")
         original_path = db.DB_PATH
         try:
             db.DB_PATH = legacy_path
@@ -80,9 +82,10 @@ class NewsletterTests(unittest.TestCase):
                 row = conn.execute("SELECT name, kind FROM feeds").fetchone()
                 self.assertEqual((row["name"], row["kind"]), ("Existing", "feed"))
                 self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Old story")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
                 self.assertEqual(conn.execute("SELECT image_url, source_description FROM articles").fetchone()[:], ("", ""))
                 self.assertIsNone(conn.execute("SELECT front_rank FROM articles").fetchone()[0])
+                self.assertEqual(conn.execute("SELECT schedule, enabled, active FROM section_schedules WHERE section = 'Sports'").fetchone()[:], ("09:00", 1, 1))
         finally:
             db.DB_PATH = original_path
 
@@ -313,9 +316,41 @@ class NewsletterTests(unittest.TestCase):
         data[f"enabled_{sections[0]}"] = "on"
         self.post("/admin/sections/schedules", data)
         with db.connect() as conn:
-            rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT section, schedule, enabled FROM section_schedules")}
+            rows = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
+                "SELECT section, schedule, enabled, active FROM section_schedules")}
         self.assertEqual(set(rows), set(sections))
-        self.assertEqual(rows[sections[0]], ("11:30", 1))
+        self.assertEqual(rows[sections[0]], ("11:30", 1, 1))
+
+    def test_admin_can_add_and_remove_sections(self):
+        page = self.client.get("/admin", auth=self.auth).text
+        self.assertIn('action="/admin/sections/add"', page)
+        self.assertIn('action="/admin/sections/remove"', page)
+        self.assertEqual(self.post("/admin/sections/add", {"section": " Science & Tech "}).status_code, 303)
+        self.assertIn("Science & Tech", services.available_sections())
+        with patch("app.services.start_generation", return_value=True) as start:
+            self.assertEqual(self.post("/admin/sections/generate", {"section": "Science & Tech"}).status_code, 303)
+            start.assert_called_once_with("Science & Tech")
+        self.assertEqual(self.post("/admin/sections/Science%20%26%20Tech/schedule",
+                                   {"schedule": "10:30", "enabled": "on"}).status_code, 303)
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO articles (edition_id, category, title, summary, why_it_matters, source_name, source_url)
+                            VALUES (?, 'Science & Tech', 'Old story', 'S', 'W', 'News', 'https://example.com/old')""",
+                         (edition_id,))
+        self.assertEqual(self.post("/admin/sections/remove", {"section": "Science & Tech"}).status_code, 303)
+        self.assertNotIn("Science & Tech", services.available_sections())
+        self.assertEqual(self.post("/admin/sections/Science%20%26%20Tech/generate", {}).status_code, 404)
+        with db.connect() as conn:
+            saved = conn.execute("SELECT schedule, enabled, active FROM section_schedules WHERE section = 'Science & Tech'").fetchone()
+            self.assertEqual(tuple(saved), ("10:30", 0, 0))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM articles WHERE title = 'Old story'").fetchone()[0], 1)
+        self.assertIn("Old story", self.client.get("/archive/2026-01-01/sections?section=Science%20%26%20Tech").text)
+        self.assertEqual(self.post("/admin/sections/add", {"section": "Science & Tech"}).status_code, 303)
+        self.assertIn("Science & Tech", services.available_sections())
+        self.assertEqual(self.post("/admin/sections/add", {"section": "   "}).status_code, 303)
+        self.assertNotIn("Other News", {section for section in services.available_sections() if section not in services.STANDARD_SECTIONS})
+        self.assertEqual(self.post("/admin/sections/add", {"section": "Sports"}).status_code, 303)
+        self.assertEqual(self.post("/admin/sections/add", {"section": "x" * 101}).status_code, 303)
 
     def test_fifo_deferred_jobs_block_later_jobs_until_cancelled(self):
         now = datetime.now(timezone.utc)

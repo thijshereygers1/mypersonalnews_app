@@ -1,8 +1,8 @@
-fastapi==0.115.12
-uvicorn==0.34.2
+fastapi==0.168.1
+uvicorn==0.58.0
 jinja2==3.1.6
-python-multipart==0.0.30
-feedparser==6.0.11
-APScheduler==3.11.0
-google-genai==1.16.1
-requests==2.32.4
+python-multipart==0.0.35
+feedparser==6.0.14
+APScheduler==3.11.3
+google-genai==3.11.1
+requests==2.34.2

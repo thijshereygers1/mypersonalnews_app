@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/svg+xml" href="/images/favicon.svg">
+  <title>{% block title %}{{ config.title }}{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header><div class="wrap nav"><a class="brand" href="/">{{ config.title }}</a><nav><a href="/">Today</a><a href="/archive">Archive</a><a href="/admin">Admin</a></nav></div></header>
+<main class="wrap">
+  {% if request.query_params.get('message') %}<div class="banner success" role="status">{{ request.query_params.get('message') }}</div>{% endif %}
+  {% if request.query_params.get('error') %}<div class="banner error" role="alert">{{ request.query_params.get('error') }}</div>{% endif %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="wrap">Your news, thoughtfully collected.</footer>
+</body>
+</html>

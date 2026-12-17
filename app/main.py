@@ -1,0 +1,262 @@
+"""Web routes and scheduler for the self-hosted newsletter."""
+
+import base64
+import hmac
+import os
+import sqlite3
+import tempfile
+from contextlib import asynccontextmanager
+from datetime import date
+from pathlib import Path
+from urllib.parse import urlparse
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from . import db, services
+
+BASE = Path(__file__).parent
+templates = Jinja2Templates(directory=str(BASE / "templates"))
+scheduler = BackgroundScheduler(timezone="UTC")
+TABLES = ("feeds", "settings", "editions", "articles")
+COLUMNS = {
+    "feeds": ("id", "name", "url", "enabled"),
+    "settings": ("key", "value"),
+    "editions": ("id", "date", "title", "intro", "created_at"),
+    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url"),
+}
+SEARCH_QUERIES = {}
+for name, columns in COLUMNS.items():
+    condition = " OR ".join(f"CAST({col} AS TEXT) LIKE ?" for col in columns)
+    if name == "settings":
+        condition = f"key != 'gemini_api_key' AND ({condition})"
+    SEARCH_QUERIES[name] = (
+        f"SELECT COUNT(*) FROM {name} WHERE {condition}",
+        f"SELECT * FROM {name} WHERE {condition} LIMIT 50 OFFSET ?",
+    )
+
+
+def schedule_job():
+    hour, minute = map(int, db.settings()["schedule"].split(":"))
+    scheduler.add_job(services.start_generation, "cron", hour=hour, minute=minute, id="daily", replace_existing=True)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    db.initialize()
+    schedule_job()
+    scheduler.start()
+    yield
+    scheduler.shutdown(wait=False)
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
+app.mount("/images", StaticFiles(directory=str(BASE.parent / "images")), name="images")
+
+
+@app.middleware("http")
+async def protect_admin(request, call_next):
+    if request.url.path == "/admin" or request.url.path.startswith("/admin/"):
+        password = os.environ.get("ADMIN_PASSWORD", "")
+        if not password:
+            return Response("Set ADMIN_PASSWORD to enable the admin portal.", status_code=503)
+        try:
+            scheme, encoded = request.headers.get("authorization", "").split(" ", 1)
+            username, supplied = base64.b64decode(encoded, validate=True).decode("utf-8").split(":", 1)
+        except (ValueError, UnicodeError):
+            scheme, username, supplied = "", "", ""
+        if (scheme.lower() != "basic"
+                or not hmac.compare_digest(username.encode(), os.environ.get("ADMIN_USERNAME", "admin").encode())
+                or not hmac.compare_digest(supplied.encode(), password.encode())):
+            return Response("Authentication required", status_code=401, headers={"WWW-Authenticate": 'Basic realm="Newsletter admin"'})
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin") or request.headers.get("referer", "")
+            parsed = urlparse(origin)
+            if parsed.scheme not in ("http", "https") or parsed.netloc != request.headers.get("host"):
+                return Response("Invalid request origin", status_code=403)
+    response = await call_next(request)
+    if request.url.path.startswith("/admin"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def render(request, name, **context):
+    return templates.TemplateResponse(request=request, name=name, context={"config": db.settings(), **context})
+
+
+def redirect(message, error=False, path="/admin"):
+    from urllib.parse import urlencode
+    return RedirectResponse(path + "?" + urlencode({"error" if error else "message": message}), status_code=303)
+
+
+@app.get("/health")
+def health():
+    with db.connect() as conn:
+        conn.execute("SELECT 1")
+    return {"status": "ok"}
+
+
+def edition_page(request, day=None):
+    with db.connect() as conn:
+        edition = conn.execute("SELECT * FROM editions " + ("WHERE date = ?" if day else "ORDER BY date DESC LIMIT 1"), (day,) if day else ()).fetchone()
+        if day and not edition:
+            raise HTTPException(404, "Edition not found")
+        articles = conn.execute("SELECT * FROM articles WHERE edition_id = ? ORDER BY category, id", (edition["id"],)).fetchall() if edition else []
+        dates = [row["date"] for row in conn.execute("SELECT date FROM editions ORDER BY date DESC")]
+    return render(request, "edition.html", edition=edition, articles=articles, dates=dates)
+
+
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request):
+    return edition_page(request)
+
+
+@app.get("/archive", response_class=HTMLResponse)
+def archive(request: Request, q: str = ""):
+    with db.connect() as conn:
+        editions = conn.execute(
+            """SELECT * FROM editions e WHERE e.date LIKE ? OR e.title LIKE ? OR e.intro LIKE ?
+               OR EXISTS (SELECT 1 FROM articles a WHERE a.edition_id = e.id AND
+                  (a.title LIKE ? OR a.category LIKE ? OR a.summary LIKE ?))
+               ORDER BY e.date DESC""", tuple([f"%{q}%"] * 6),
+        ).fetchall()
+    return render(request, "archive.html", editions=editions, q=q)
+
+
+@app.get("/archive/{day}", response_class=HTMLResponse)
+def archive_day(request: Request, day: str):
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(404, "Edition not found")
+    return edition_page(request, day)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin(request: Request):
+    with db.connect() as conn:
+        feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
+    return render(request, "admin.html", feeds=feeds, status=services.status, key_from_env=bool(os.environ.get("GEMINI_API_KEY")))
+
+
+@app.post("/admin/settings")
+async def save_settings(request: Request):
+    form = await request.form()
+    values = {key: str(form.get(key, "")).strip() for key in ("title", "interests", "tone", "model", "articles_per_feed", "schedule")}
+    try:
+        hour, minute = map(int, values["schedule"].split(":"))
+        count = int(values["articles_per_feed"])
+        if not (0 <= hour <= 23 and 0 <= minute <= 59 and 1 <= count <= 50 and all(values.values())):
+            raise ValueError()
+    except ValueError:
+        return redirect("Enter valid settings, a UTC time and 1–50 articles per feed.", True)
+    values["schedule"] = f"{hour:02d}:{minute:02d}"
+    if str(form.get("gemini_api_key", "")).strip():
+        values["gemini_api_key"] = str(form["gemini_api_key"]).strip()
+    if form.get("clear_key"):
+        values["gemini_api_key"] = ""
+    with db.connect() as conn:
+        conn.executemany("UPDATE settings SET value = ? WHERE key = ?", [(value, key) for key, value in values.items()])
+    schedule_job()
+    return redirect("Settings saved.")
+
+
+@app.post("/admin/feeds")
+async def save_feed(request: Request):
+    form = await request.form()
+    name, url = str(form.get("name", "")).strip(), str(form.get("url", "")).strip()
+    if not name or not services.valid_url(url):
+        return redirect("Enter a name and a valid HTTP(S) feed URL.", True)
+    feed_id = str(form.get("id", ""))
+    if feed_id and not feed_id.isdecimal():
+        return redirect("Invalid feed ID.", True)
+    with db.connect() as conn:
+        if feed_id:
+            conn.execute("UPDATE feeds SET name = ?, url = ?, enabled = ? WHERE id = ?", (name, url, int(bool(form.get("enabled"))), int(feed_id)))
+        else:
+            conn.execute("INSERT INTO feeds (name, url, enabled) VALUES (?, ?, ?)", (name, url, int(bool(form.get("enabled")))))
+    return redirect("Feed saved.")
+
+
+@app.post("/admin/feeds/{feed_id}/delete")
+def delete_feed(feed_id: int):
+    with db.connect() as conn:
+        conn.execute("DELETE FROM feeds WHERE id = ?", (feed_id,))
+    return redirect("Feed deleted.")
+
+
+@app.get("/admin/feeds/{feed_id}/preview", response_class=HTMLResponse)
+def preview_feed(request: Request, feed_id: int):
+    with db.connect() as conn:
+        feed = conn.execute("SELECT * FROM feeds WHERE id = ?", (feed_id,)).fetchone()
+    if not feed:
+        raise HTTPException(404)
+    try:
+        items = services.fetch_feed(feed["url"], 5)
+        return render(request, "preview.html", feed=feed, items=items)
+    except Exception:
+        return redirect("Feed preview failed. Check the URL and server logs.", True)
+
+
+@app.post("/admin/generate")
+def generate_now():
+    if not services.start_generation():
+        return redirect("An edition is already being generated.", True)
+    return redirect("Generation started. This page will refresh while it runs.")
+
+
+@app.get("/admin/db", response_class=HTMLResponse)
+def database_browser(request: Request, table: str = "feeds", q: str = "", page: int = 1):
+    if table not in TABLES:
+        raise HTTPException(404)
+    page = max(1, page)
+    with db.connect() as conn:
+        counts = {name: conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in TABLES}
+        columns = COLUMNS[table]
+        count_query, rows_query = SEARCH_QUERIES[table]
+        count = conn.execute(count_query, [f"%{q}%"] * len(columns)).fetchone()[0]
+        rows = conn.execute(rows_query, [f"%{q}%"] * len(columns) + [(page - 1) * 50]).fetchall()
+    return render(request, "db.html", tables=TABLES, table=table, columns=columns, rows=rows, counts=counts, count=count, page=page, q=q, size=db.DB_PATH.stat().st_size)
+
+
+@app.get("/admin/db/export.json")
+def export_json():
+    with db.connect() as conn:
+        data = {table: [dict(row) for row in conn.execute(f"SELECT * FROM {table}")] for table in TABLES}
+    data["settings"] = [row for row in data["settings"] if row["key"] != "gemini_api_key"]
+    return JSONResponse(data, headers={"Content-Disposition": 'attachment; filename="newsletter.json"'})
+
+
+@app.get("/admin/db/backup")
+def backup():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "backup.db"
+        with db.connect() as source, sqlite3.connect(path) as target:
+            source.backup(target)
+        data = path.read_bytes()
+    return Response(data, media_type="application/vnd.sqlite3", headers={"Content-Disposition": 'attachment; filename="newsletter.db"'})
+
+
+@app.post("/admin/db/vacuum")
+def vacuum():
+    with db.connect() as conn:
+        conn.execute("VACUUM")
+    return redirect("Database compacted.", path="/admin/db")
+
+
+@app.post("/admin/db/clear")
+async def clear_editions(request: Request):
+    form = await request.form()
+    try:
+        before = date.fromisoformat(str(form.get("before", ""))).isoformat()
+        if form.get("confirm") != "yes":
+            raise ValueError()
+    except ValueError:
+        return redirect("Choose a date and confirm deletion.", True, "/admin/db")
+    with db.connect() as conn:
+        conn.execute("DELETE FROM editions WHERE date < ?", (before,))
+    return redirect("Older editions deleted.", path="/admin/db")

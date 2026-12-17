@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+{% if edition %}
+<p class="eyebrow">{{ edition.date }} · Daily edition</p>
+<h1>{{ edition.title }}</h1>
+<p class="intro">{{ edition.intro }}</p>
+{% for category, stories in articles|groupby('category') %}
+<section><h2>{{ category }}</h2><div class="cards">
+{% for story in stories %}
+<article class="card"><h3>{{ story.title }}</h3><p>{{ story.summary }}</p><p><strong>Why it matters:</strong> {{ story.why_it_matters }}</p><a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer">Read at {{ story.source_name }} ↗</a></article>
+{% endfor %}</div></section>
+{% endfor %}
+<nav class="date-nav" aria-label="Edition navigation">
+{% set i = dates.index(edition.date) %}
+{% if i + 1 < dates|length %}<a href="/archive/{{ dates[i + 1] }}">← Older edition</a>{% endif %}
+<a href="/archive">All editions</a>
+{% if i > 0 %}<a href="/archive/{{ dates[i - 1] }}">Newer edition →</a>{% endif %}
+</nav>
+{% else %}
+<h1>Welcome to your daily briefing.</h1><p class="intro">No edition yet. Add a few feeds and generate your first newsletter in the <a href="/admin">admin portal</a>.</p>
+{% endif %}
+{% endblock %}

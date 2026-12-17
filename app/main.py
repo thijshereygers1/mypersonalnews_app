@@ -22,6 +22,21 @@ BASE = Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 scheduler = BackgroundScheduler(timezone="UTC")
 TABLES = ("feeds", "settings", "editions", "articles")
+COLUMNS = {
+    "feeds": ("id", "name", "url", "enabled"),
+    "settings": ("key", "value"),
+    "editions": ("id", "date", "title", "intro", "created_at"),
+    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url"),
+}
+SEARCH_QUERIES = {}
+for name, columns in COLUMNS.items():
+    condition = " OR ".join(f"CAST({col} AS TEXT) LIKE ?" for col in columns)
+    if name == "settings":
+        condition = f"key != 'gemini_api_key' AND ({condition})"
+    SEARCH_QUERIES[name] = (
+        f"SELECT COUNT(*) FROM {name} WHERE {condition}",
+        f"SELECT * FROM {name} WHERE {condition} LIMIT 50 OFFSET ?",
+    )
 
 
 def schedule_job():
@@ -200,13 +215,10 @@ def database_browser(request: Request, table: str = "feeds", q: str = "", page: 
     page = max(1, page)
     with db.connect() as conn:
         counts = {name: conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in TABLES}
-        columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
-        # Never expose the stored key through browsing or search.
-        where = " OR ".join(f"CAST({col} AS TEXT) LIKE ?" for col in columns)
-        if table == "settings":
-            where = f"key != 'gemini_api_key' AND ({where})"
-        count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", [f"%{q}%"] * len(columns)).fetchone()[0]
-        rows = conn.execute(f"SELECT * FROM {table} WHERE {where} LIMIT 50 OFFSET ?", [f"%{q}%"] * len(columns) + [(page - 1) * 50]).fetchall()
+        columns = COLUMNS[table]
+        count_query, rows_query = SEARCH_QUERIES[table]
+        count = conn.execute(count_query, [f"%{q}%"] * len(columns)).fetchone()[0]
+        rows = conn.execute(rows_query, [f"%{q}%"] * len(columns) + [(page - 1) * 50]).fetchall()
     return render(request, "db.html", tables=TABLES, table=table, columns=columns, rows=rows, counts=counts, count=count, page=page, q=q, size=db.DB_PATH.stat().st_size)
 
 

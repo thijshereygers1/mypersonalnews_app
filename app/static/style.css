@@ -75,6 +75,16 @@ h3 { margin-top: 0; font-size: 1.17rem; }
 }
 .intro { max-width: 760px; color: #52617a; font-size: clamp(1.08rem, 2.4vw, 1.28rem); }
 section { margin-top: 44px; }
+.admin-nav { display: flex; flex-wrap: wrap; gap: 18px; margin-block: 24px; }
+.admin-nav a { font-weight: 650; }
+.admin-status { color: var(--muted); font-size: .9rem; }
+.section-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 18px; margin-block: 24px; }
+.section-card { border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+.section-card p { color: var(--muted); font-size: .9rem; }
+.section-card details { margin-top: 16px; }
+.admin-disclosure { margin-top: 32px; }
+.admin-disclosure > summary { font-size: 1.2rem; font-weight: 650; }
+#settings, #sections, #sources, #instruments, #locations { scroll-margin-top: 100px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 18px; }
 .card, .panel {
   padding: 24px;

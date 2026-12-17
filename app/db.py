@@ -1,8 +1,10 @@
 """SQLite persistence for settings, feeds and published editions."""
 
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_PATH = Path(os.environ.get("DATABASE_PATH", "/data/newsletter.db"))
@@ -96,6 +98,13 @@ def initialize():
                 fetched_at TEXT NOT NULL, items TEXT NOT NULL,
                 PRIMARY KEY (url, kind, item_limit)
             );
+            CREATE TABLE IF NOT EXISTS source_articles (
+                source_url TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                source_name TEXT NOT NULL DEFAULT '', feed_url TEXT NOT NULL DEFAULT '',
+                image_url TEXT NOT NULL DEFAULT '', language TEXT NOT NULL DEFAULT '',
+                source_date TEXT NOT NULL DEFAULT '', first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+                frontpage_score INTEGER NOT NULL DEFAULT 0 CHECK(frontpage_score BETWEEN 0 AND 100)
+            );
             CREATE TABLE IF NOT EXISTS source_suggestions (
                 url TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL
             );
@@ -139,6 +148,9 @@ def initialize():
             for column in ("image_url", "source_description", "source_date"):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if "frontpage_score" not in columns:
+                conn.execute(f"""ALTER TABLE {table} ADD COLUMN frontpage_score INTEGER NOT NULL DEFAULT 0
+                                 CHECK(frontpage_score BETWEEN 0 AND 100)""")
         if "front_rank" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
         if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
@@ -172,7 +184,45 @@ def initialize():
         conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, attempts, message)
                         SELECT '', edition_date, 'retry', next_at, attempts, message FROM generation_retry""")
         conn.execute("DELETE FROM generation_retry")
-        conn.execute("PRAGMA user_version = 10")
+        if version < 11:
+            conn.execute("""UPDATE articles SET frontpage_score = 101 - front_rank
+                            WHERE front_rank BETWEEN 1 AND 3""")
+            for row in conn.execute("SELECT * FROM source_cache"):
+                _archive_sources(conn, json.loads(row["items"]), row["url"])
+            for table, source in (("articles", "source_name"), ("exploration_articles", "feed_name")):
+                for row in conn.execute(f"SELECT * FROM {table}"):
+                    _archive_sources(conn, [{
+                        "url": row["source_url"], "title": row["title"], "description": row["source_description"],
+                        "source": row[source], "source_date": row["source_date"], "image_url": row["image_url"],
+                    }], "")
+                    conn.execute("UPDATE source_articles SET frontpage_score = MAX(frontpage_score, ?) WHERE source_url = ?",
+                                 (row["frontpage_score"], row["source_url"]))
+        conn.execute("PRAGMA user_version = 11")
+
+
+def _archive_sources(conn, items, feed_url):
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executemany(
+        """INSERT INTO source_articles
+           (source_url, title, description, source_name, feed_url, image_url, language, source_date, first_seen, last_seen)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(source_url) DO UPDATE SET title = excluded.title,
+           description = CASE WHEN excluded.description != '' THEN excluded.description ELSE description END,
+           source_name = CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE source_name END,
+           feed_url = CASE WHEN excluded.feed_url != '' THEN excluded.feed_url ELSE feed_url END,
+           image_url = CASE WHEN excluded.image_url != '' THEN excluded.image_url ELSE image_url END,
+           language = CASE WHEN excluded.language != '' THEN excluded.language ELSE language END,
+           source_date = CASE WHEN excluded.source_date != '' THEN excluded.source_date ELSE source_date END,
+           last_seen = excluded.last_seen""",
+        [(item["url"], item["title"], item.get("description", ""), item.get("source", ""), feed_url,
+          item.get("image_url", ""), item.get("language", ""), item.get("source_date", ""), now, now)
+         for item in items])
+
+
+def archive_sources(items, feed_url=""):
+    """Keep every fetched article independently of caches, jobs and edition replacement."""
+    with connect() as conn:
+        _archive_sources(conn, items, feed_url)
 
 
 def settings():

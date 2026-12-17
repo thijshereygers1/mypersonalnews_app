@@ -82,12 +82,29 @@ class NewsletterTests(unittest.TestCase):
                 row = conn.execute("SELECT name, kind FROM feeds").fetchone()
                 self.assertEqual((row["name"], row["kind"]), ("Existing", "feed"))
                 self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Old story")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
                 self.assertEqual(conn.execute("SELECT image_url, source_description FROM articles").fetchone()[:], ("", ""))
                 self.assertIsNone(conn.execute("SELECT front_rank FROM articles").fetchone()[0])
+                self.assertEqual(conn.execute("SELECT title, frontpage_score FROM source_articles").fetchone()[:], ("Old story", 0))
                 self.assertEqual(conn.execute("SELECT schedule, enabled, active FROM section_schedules WHERE section = 'Sports'").fetchone()[:], ("09:00", 1, 1))
         finally:
             db.DB_PATH = original_path
+
+    def test_scoring_upgrade_imports_cached_unselected_sources_and_preserves_ranks(self):
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("PRAGMA user_version = 10")
+            conn.execute("UPDATE articles SET front_rank = 1 WHERE edition_id = ?", (edition_id,))
+            conn.execute("INSERT INTO source_cache VALUES (?, 'feed', 10, ?, ?)",
+                         ("https://example.com/feed", datetime.now(timezone.utc).isoformat(),
+                          json.dumps([{"url": "https://example.com/unselected", "title": "Unselected", "description": "Original excerpt"}])))
+        db.initialize()
+        db.initialize()
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT front_rank, frontpage_score FROM articles").fetchone()[:], (1, 100))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_articles").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT description, feed_url FROM source_articles WHERE title = 'Unselected'").fetchone()[:],
+                             ("Original excerpt", "https://example.com/feed"))
 
     def test_feeds_and_settings(self):
         self.assertEqual(self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"}).status_code, 303)
@@ -296,7 +313,7 @@ class NewsletterTests(unittest.TestCase):
             self.assertTrue(services.start_generation("Sports"))
         with db.connect() as conn:
             jobs = conn.execute("SELECT section, created_at FROM generation_jobs ORDER BY id").fetchall()
-            self.assertEqual([row["section"] for row in jobs], ["Sports", services.FRONT_PAGE_JOB])
+            self.assertEqual([row["section"] for row in jobs], ["Sports", services.WEATHER_JOB, services.FRONT_PAGE_JOB])
             self.assertTrue(all(row["created_at"] for row in jobs))
             now = datetime.now(timezone.utc).isoformat()
             conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, message, started_at, finished_at)
@@ -347,7 +364,7 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             jobs = conn.execute("SELECT section, scheduled FROM generation_jobs ORDER BY id").fetchall()
             self.assertEqual([tuple(row) for row in jobs],
-                             [("Science", 1), ("Sports", 1), (services.FRONT_PAGE_JOB, 1)])
+                             [("Science", 1), ("Sports", 1), (services.WEATHER_JOB, 1), (services.FRONT_PAGE_JOB, 1)])
             self.assertTrue(all(row["created_at"] for row in conn.execute("SELECT created_at FROM generation_jobs")))
             conn.execute("UPDATE settings SET value = 'Science, Sports, Art' WHERE key = 'interests'")
             conn.execute("INSERT INTO section_schedules (section, schedule, enabled) VALUES ('Art', '03:00', 1)")
@@ -356,7 +373,7 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual([row["section"] for row in conn.execute(
                 "SELECT section FROM generation_jobs ORDER BY id")],
-                ["Science", "Sports", services.FRONT_PAGE_JOB, "Art", services.FRONT_PAGE_JOB])
+                ["Science", "Sports", services.WEATHER_JOB, services.FRONT_PAGE_JOB, "Art", services.WEATHER_JOB, services.FRONT_PAGE_JOB])
         from app.main import scheduler, schedule_job
         schedule_job()
         self.assertIsNone(scheduler.get_job("daily"))
@@ -408,7 +425,7 @@ class NewsletterTests(unittest.TestCase):
             self.post("/admin/generate", {})
         with db.connect() as conn:
             self.assertEqual([row["section"] for row in conn.execute(
-                "SELECT section FROM generation_jobs ORDER BY id")], ["Science", "Sports", services.FRONT_PAGE_JOB])
+                "SELECT section FROM generation_jobs ORDER BY id")], ["Science", "Sports", services.WEATHER_JOB, services.FRONT_PAGE_JOB])
             self.assertTrue(all(row["created_at"] for row in conn.execute("SELECT created_at FROM generation_jobs")))
 
     def test_schedule_survives_topic_capitalization_change(self):
@@ -424,7 +441,7 @@ class NewsletterTests(unittest.TestCase):
             services.start_scheduled_section("science")
         with db.connect() as conn:
             self.assertEqual([row["section"] for row in conn.execute(
-                "SELECT section FROM generation_jobs ORDER BY id")], ["science", services.FRONT_PAGE_JOB])
+                "SELECT section FROM generation_jobs ORDER BY id")], ["science", services.WEATHER_JOB, services.FRONT_PAGE_JOB])
 
     def test_front_page_ranks_saved_sections_without_replacing_stories(self):
         edition_id = self.insert_reader_edition()
@@ -434,28 +451,136 @@ class NewsletterTests(unittest.TestCase):
                             VALUES (?, 'Sports', 'Match', 'Summary', 'Impact', 'News', 'https://example.com/b')""",
                          (edition_id,))
             ids = [row["id"] for row in conn.execute("SELECT id FROM articles ORDER BY id")]
-        response = SimpleNamespace(text=json.dumps({"intro": "Today's news", "front_page": ids[::-1]}))
-        with patch("app.services.generate_content", return_value=response) as generate_content:
+            conn.execute("UPDATE articles SET frontpage_score = 90 WHERE id = ?", (ids[1],))
+            conn.execute("UPDATE settings SET value = '' WHERE key = 'gemini_api_key'")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch("app.services.genai.Client", side_effect=AssertionError("No AI")):
             services.generate_front_page("2026-01-01")
-        self.assertIn("rank exactly 2 distinct", generate_content.call_args.kwargs["contents"])
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT intro FROM editions WHERE id = ?", (edition_id,)).fetchone()[0],
-                             "Today's news")
+                             "Match / Discovery")
             self.assertEqual([row["id"] for row in conn.execute(
                 "SELECT id FROM articles WHERE edition_id = ? ORDER BY front_rank", (edition_id,))], ids[::-1])
             conn.execute("UPDATE articles SET language = 'nl' WHERE id = ?", (ids[0],))
-        with patch("app.services.generate_content", return_value=response):
+            conn.execute("UPDATE articles SET frontpage_score = 95 WHERE id = ?", (ids[0],))
+        with patch("app.services.genai.Client", side_effect=AssertionError("No AI")):
             services.generate_front_page("2026-01-01")
         with db.connect() as conn:
             self.assertEqual([row["id"] for row in conn.execute(
                 "SELECT id FROM articles WHERE edition_id = ? ORDER BY front_rank", (edition_id,))], ids)
-        response.text = json.dumps({"intro": "Invalid", "front_page": [ids[0], ids[0]]})
-        with patch("app.services.generate_content", return_value=response):
-            with self.assertRaises(services.GenerationError):
-                services.generate_front_page("2026-01-01")
+        with self.assertRaises(services.GenerationError):
+            services.generate_front_page("2025-01-01")
+
+    def test_front_page_top_three_scores_ties_and_duplicate_sources(self):
+        edition_id = self.insert_reader_edition()
         with db.connect() as conn:
-            self.assertEqual(conn.execute("SELECT intro FROM editions WHERE id = ?", (edition_id,)).fetchone()[0],
-                             "Today's news")
+            conn.execute("DELETE FROM articles WHERE edition_id = ?", (edition_id,))
+            conn.executemany(
+                """INSERT INTO articles (edition_id, category, title, summary, why_it_matters,
+                   source_name, source_url, frontpage_score) VALUES (?, 'Science', ?, 'S', 'W', 'News', ?, ?)""",
+                [(edition_id, title, "https://example.com/" + url, score) for title, url, score in (
+                    ("Low story", "low", 10), ("First tie", "first", 80), ("Second tie", "second", 80),
+                    ("Lead story", "lead", 95), ("Duplicate lead", "lead", 90))])
+        with patch("app.services.genai.Client", side_effect=AssertionError("No AI")):
+            services.generate_front_page("2026-01-01")
+            page = self.client.get("/archive/2026-01-01").text
+        self.assertLess(page.index("<h3 data-field=\"title\">Lead story"), page.index("<h3 data-field=\"title\">First tie"))
+        self.assertLess(page.index("<h3 data-field=\"title\">First tie"), page.index("<h3 data-field=\"title\">Second tie"))
+        self.assertNotIn("<h3 data-field=\"title\">Low story", page)
+        self.assertNotIn("<h3 data-field=\"title\">Duplicate lead", page)
+        with db.connect() as conn:
+            conn.execute("DELETE FROM articles WHERE title NOT IN ('Lead story', 'Duplicate lead')")
+        services.generate_front_page("2026-01-01")
+        page = self.client.get("/archive/2026-01-01").text
+        self.assertNotIn("ranking unavailable", page)
+        self.assertNotIn("<h3 data-field=\"title\">Duplicate lead", page)
+
+    def test_frontpage_job_bypasses_deferred_gemini_and_refreshes_after_retry(self):
+        self.insert_reader_edition()
+        now = datetime.now(timezone.utc)
+        with db.connect() as conn:
+            retry_id = conn.execute(
+                """INSERT INTO generation_jobs (section, edition_date, state, next_at)
+                   VALUES ('Science', '2026-01-01', 'retry', ?)""",
+                ((now + timedelta(hours=1)).isoformat(),)).lastrowid
+            front_id = conn.execute(
+                """INSERT INTO generation_jobs (section, edition_date, state, next_at)
+                   VALUES (?, '2026-01-01', 'queued', ?)""", (services.FRONT_PAGE_JOB, now.isoformat())).lastrowid
+        with patch("app.services.threading.Thread") as thread:
+            self.assertTrue(services.dispatch_generation())
+            selected = thread.call_args.kwargs["args"][0]
+            self.assertEqual(selected["id"], front_id)
+        try:
+            with patch("app.services.genai.Client", side_effect=AssertionError("No AI")):
+                services.run_generation(selected)
+            with db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT state FROM generation_jobs WHERE id = ?", (retry_id,)).fetchone()[0], "retry")
+                retry = dict(conn.execute("SELECT * FROM generation_jobs WHERE id = ?", (retry_id,)).fetchone())
+            with patch("app.services.generate_section", return_value="Published"):
+                self.run_job(retry)
+            with db.connect() as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM generation_jobs WHERE section = ? AND state = 'queued'",
+                    (services.FRONT_PAGE_JOB,)).fetchone()[0], 1)
+        finally:
+            services.status["running"] = False
+
+    def test_frontpage_uses_current_location_not_gemini_checkpoint(self):
+        edition_id = self.insert_reader_edition()
+        today = datetime.now(timezone.utc).date().isoformat()
+        self.post("/admin/locations", {"name": "Brasschaat, Belgium", "latitude": 51.29, "longitude": 4.49})
+        with db.connect() as conn:
+            conn.execute("UPDATE editions SET date = ? WHERE id = ?", (today, edition_id))
+        forecast = {"timezone": "Europe/Brussels", "days": [
+            {"date": today, "high": 8, "low": 3, "rain": 20, "condition": "Overcast"}], "hours": []}
+        with patch("app.services.generation_inputs", side_effect=AssertionError("Must not use Gemini inputs")), \
+                patch("app.services.genai.Client", side_effect=AssertionError("No AI")), \
+                patch("app.weather.fetch_forecast", return_value=forecast) as fetch:
+            services.generate_weather(today)
+        with patch("app.services.genai.Client", side_effect=AssertionError("No AI")), \
+                patch("app.weather.fetch_forecast", side_effect=AssertionError("Frontpage must use the database")):
+            services.generate_front_page(today)
+        saved = fetch.call_args.args[0]
+        self.assertEqual((saved["name"], saved["latitude"], saved["longitude"]), ("Brasschaat, Belgium", 51.29, 4.49))
+        with patch("app.weather.fetch_forecast", side_effect=AssertionError("Reader must use the database")):
+            page = self.client.get("/").text
+        self.assertIn("<h3>Brasschaat, Belgium</h3>", page)
+        self.assertIn("Time zone: Europe/Brussels (timekeeping region, not the forecast location)", page)
+
+    def test_admin_prioritizes_settings_sections_and_keeps_logs_on_jobs_page(self):
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, message)
+                            VALUES ('Sports', '2026-01-01', 'failed', '', 'Detailed provider diagnostic')""")
+        page = self.client.get("/admin", auth=self.auth).text
+        self.assertLess(page.index("<h2>Newsletter settings"), page.index("<h2>Section generation"))
+        self.assertNotIn("Detailed provider diagnostic", page)
+        self.assertIn("Detailed provider diagnostic", self.client.get("/admin/jobs", auth=self.auth).text)
+        with patch("app.services.dispatch_generation"):
+            result = self.post("/admin/frontpage/generate", {})
+        self.assertEqual(result.status_code, 303)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT section FROM generation_jobs ORDER BY id DESC LIMIT 1").fetchone()[0],
+                             services.FRONT_PAGE_JOB)
+
+    def test_discovery_is_separate_from_frontpage_and_preserves_saved_data(self):
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("UPDATE settings SET value = '1' WHERE key = 'exploration_enabled'")
+        with patch("app.services.dispatch_generation"):
+            services.start_edition_generation()
+        with db.connect() as conn:
+            sections = [row["section"] for row in conn.execute("SELECT section FROM generation_jobs ORDER BY id")]
+        self.assertEqual(sections[-3:], [services.DISCOVERY_JOB, services.WEATHER_JOB, services.FRONT_PAGE_JOB])
+        story = services.Story(source_index=0, category="Gardening", title="Garden", summary="S",
+                               why_it_matters="W", frontpage_score=25)
+        item = {"url": "https://example.com/garden", "title": "Garden", "topic": "Gardening",
+                "feed_url": "https://example.com/garden-feed"}
+        db.archive_sources([item])
+        with patch("app.services.explore_articles", return_value=[(story, item)]):
+            services.generate_discovery("2026-01-01")
+        services.generate_front_page("2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT title, frontpage_score FROM exploration_articles").fetchone()[:], ("Garden", 25))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM articles WHERE edition_id = ?", (edition_id,)).fetchone()[0], 1)
 
     def test_scheduled_edition_builds_sections_then_front_page(self):
         with db.connect() as conn:
@@ -479,16 +604,16 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             ids = [row["id"] for row in conn.execute("SELECT id FROM articles ORDER BY id")]
             self.assertEqual(len(ids), 2)
-        response = SimpleNamespace(text=json.dumps({"intro": "Together", "front_page": ids[::-1]}))
-        with patch("app.services.generate_content", return_value=response):
+        with patch("app.services.genai.Client", side_effect=AssertionError("No AI")):
             self.run_job(jobs[2])
+            self.run_job(jobs[3])
         page = self.client.get("/").text
-        self.assertIn("Together", page)
+        self.assertIn("Science story / Sports story", page)
         self.assertIn("Science story", page)
         self.assertIn("Sports story", page)
         with db.connect() as conn:
             self.assertEqual([row["state"] for row in conn.execute(
-                "SELECT state FROM generation_jobs ORDER BY id")], ["done", "done", "done"])
+                "SELECT state FROM generation_jobs ORDER BY id")], ["done", "done", "done", "done"])
     def test_all_section_schedules_save_at_once(self):
         sections = services.available_sections()
         data = {f"schedule_{name}": "11:30" for name in sections}
@@ -575,7 +700,11 @@ class NewsletterTests(unittest.TestCase):
 
     def test_market_history_cache_and_admin_tracking(self):
         self.assertEqual(self.post("/admin/instruments", {"symbol": "../BAD", "name": "Bad"}).status_code, 303)
-        self.post("/admin/instruments", {"symbol": "aapl.us", "name": "Apple"})
+        with patch("app.finance.fetch_prices", return_value=[{"date": "2026-01-01", "close": 1.0}]) as validate:
+            self.post("/admin/instruments", {"symbol": "aapl.us", "name": "Apple"})
+        validate.assert_called_once_with("AAPL.US")
+        with db.connect() as conn:
+            conn.execute("DELETE FROM price_cache")
         today = datetime.now(timezone.utc).date()
         recent = (today - timedelta(days=3)).isoformat()
         old = (today - timedelta(days=100)).isoformat()
@@ -595,8 +724,84 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM price_cache").fetchone()[0], 0)
 
+    def test_invalid_or_unavailable_instruments_are_not_saved(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        for content in (b"No data", b"Date,Close\n2026-01-01,nan\n", b"Date,Close\n2026-01-01,-1\n"):
+            response.iter_content.return_value = iter([content])
+            with patch("app.finance.requests.get", return_value=response):
+                result = self.post("/admin/instruments", {"symbol": "TYPO.US", "name": "Typo"})
+            self.assertIn("error=", result.headers["location"])
+        with patch("app.finance.requests.get", side_effect=requests.Timeout()):
+            result = self.post("/admin/instruments", {"symbol": "AAPL.US", "name": "Apple"})
+        self.assertIn("unavailable", result.headers["location"])
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM instruments").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM price_cache").fetchone()[0], 0)
+
+    def test_all_fetched_articles_survive_ai_failure_cache_expiry_and_edition_deletion(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        items = [{"url": "https://example.com/" + str(i), "title": "Source " + str(i), "description": "Detail"}
+                 for i in range(3)]
+        with patch("app.services.fetch_feed", return_value=items), \
+                patch("app.services.generate_content", side_effect=services.TransientGenerationError("Busy")):
+            with self.assertRaises(services.TransientGenerationError):
+                services.generate_section("Sports", "2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_articles").fetchone()[0], 3)
+            conn.execute("DELETE FROM source_cache")
+        story = services.Story(source_index=0, category="Sports", title="Selected", summary="S",
+                               why_it_matters="W", frontpage_score=87)
+        with patch("app.services.fetch_feed", return_value=items), \
+                patch("app.services.fill_section", return_value=[(story, {**items[0], "source": "News"})]):
+            services.generate_section("Sports", "2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT title, frontpage_score FROM articles").fetchone()[:], ("Selected", 87))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_articles").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT frontpage_score FROM source_articles WHERE source_url = ?", (items[0]["url"],)).fetchone()[0], 87)
+            conn.execute("DELETE FROM editions")
+            conn.execute("DELETE FROM source_cache")
+        db.initialize()
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_articles").fetchone()[0], 3)
+        exported = self.client.get("/admin/db/export.json", auth=self.auth).json()
+        self.assertEqual(len(exported["source_articles"]), 3)
+
+    def test_invalid_gemini_score_keeps_published_section(self):
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("UPDATE articles SET category = 'Sports' WHERE edition_id = ?", (edition_id,))
+        item = {"url": "https://example.com/new", "title": "New", "source": "News"}
+        response = {"intro": "Intro", "stories": [{"source_index": 0, "category": "Sports",
+                    "title": "Invalid", "summary": "S", "why_it_matters": "W", "frontpage_score": 101}]}
+        with patch("app.services.generate_content", return_value=SimpleNamespace(text=json.dumps(response))), \
+                patch("app.services.cached_source", return_value=[item]):
+            self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+            with self.assertRaises(ValueError):
+                services.generate_section("Sports", "2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Discovery")
+
+    def test_gemini_section_scores_drive_frontpage_from_saved_articles(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        items = [{"url": "https://example.com/" + str(i), "title": "Source " + str(i)} for i in range(2)]
+        response = {"intro": "Intro", "stories": [
+            {"source_index": i, "category": "Sports", "title": title, "summary": "S",
+             "why_it_matters": "W", "frontpage_score": score}
+            for i, (title, score) in enumerate((("Routine", 20), ("Important", 95)))]}
+        with patch("app.services.fetch_feed", return_value=items), \
+                patch("app.services.generate_content", return_value=SimpleNamespace(text=json.dumps(response))) as gemini:
+            services.generate_section("Sports", "2026-01-01")
+        self.assertIn("same scale across sections", gemini.call_args.kwargs["contents"])
+        with patch("app.services.genai.Client", side_effect=AssertionError("No AI")):
+            services.generate_front_page("2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual([row[:] for row in conn.execute(
+                "SELECT title, frontpage_score FROM articles ORDER BY front_rank")], [("Important", 95), ("Routine", 20)])
+
     def test_finance_news_queries_tracked_fund(self):
-        self.post("/admin/instruments", {"symbol": "VWCE.DE", "name": "Vanguard FTSE All-World"})
+        with patch("app.finance.fetch_prices", return_value=[{"date": "2026-01-01", "close": 1.0}]):
+            self.post("/admin/instruments", {"symbol": "VWCE.DE", "name": "Vanguard FTSE All-World"})
         self.fill.stop()
         found = [{"title": "Fund news", "url": "https://example.com/fund", "description": "Fund details"}]
         with patch("app.services.genai.Client") as client, patch("app.services.cached_source", return_value=found) as fetch:

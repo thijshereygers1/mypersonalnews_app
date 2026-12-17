@@ -121,7 +121,7 @@
 <td>{% if hour.sun is defined %}{{ hour.sun }}%{% else %}–{% endif %}</td></tr>{% endfor %}
 </tbody></table></div>
 {% else %}<p class="empty-section">Hourly forecast unavailable for this edition.</p>{% endif %}
-<small>{{ forecast.timezone }}</small>
+<small>Time zone: {{ forecast.timezone }} (timekeeping region, not the forecast location)</small>
 {% endif %}</div>
 {% endfor %}
 <p class="weather-credit">Weather data: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a></p>

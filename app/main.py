@@ -9,7 +9,7 @@ import os
 import sqlite3
 import tempfile
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -28,13 +28,14 @@ log = logging.getLogger(__name__)
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 scheduler = BackgroundScheduler(timezone="UTC")
 TABLES = ("feeds", "settings", "editions", "articles", "exploration_articles", "exploration_feedback",
-          "locations", "edition_weather", "reader_content", "instruments", "section_schedules")
+          "locations", "edition_weather", "reader_content", "instruments", "section_schedules", "source_articles")
 COLUMNS = {
     "feeds": ("id", "name", "url", "kind", "enabled"),
     "settings": ("key", "value"),
     "editions": ("id", "date", "title", "intro", "created_at"),
-    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url", "image_url", "source_description", "front_rank"),
-    "exploration_articles": ("id", "edition_id", "topic", "title", "summary", "why_it_matters", "source_url", "feed_name", "feed_url", "image_url", "source_description"),
+    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url", "image_url", "source_description", "front_rank", "frontpage_score"),
+    "exploration_articles": ("id", "edition_id", "topic", "title", "summary", "why_it_matters", "source_url", "feed_name", "feed_url", "image_url", "source_description", "frontpage_score"),
+    "source_articles": ("source_url", "title", "description", "source_name", "feed_url", "source_date", "frontpage_score", "first_seen", "last_seen"),
     "exploration_feedback": ("source_url", "topic", "interested"),
     "locations": ("id", "name", "latitude", "longitude"),
     "edition_weather": ("edition_id", "location_id", "location_name", "forecast"),
@@ -134,13 +135,17 @@ def render(request, name, **context):
                FROM exploration_articles a LEFT JOIN exploration_feedback f ON a.source_url = f.source_url
                JOIN editions e ON e.id = a.edition_id ORDER BY e.date DESC, a.id DESC LIMIT 20"""
         ).fetchall() if name == "admin.html" else []
-        jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
-                               OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall() if name == "admin.html" else []
+        section_counts = {services.canonical_section(row["category"]): row["total"] for row in conn.execute(
+            """SELECT category, COUNT(*) AS total FROM articles
+               WHERE edition_id = (SELECT id FROM editions ORDER BY date DESC LIMIT 1) GROUP BY category"""
+        )} if name == "admin.html" else {}
+        job_counts = dict(conn.execute("SELECT state, COUNT(*) FROM generation_jobs GROUP BY state")) if name == "admin.html" else {}
         schedules = section_schedule_map(conn) if name == "admin.html" else {}
     return templates.TemplateResponse(request=request, name=name, context={
         "config": db.settings(), "locations": locations, "instruments": instruments,
         "languages": reader.LANGUAGES, "discovery_articles": discovery_articles,
-        "jobs": jobs, "schedules": schedules, "standard_sections": services.available_sections(), **context})
+        "job_counts": job_counts, "section_counts": section_counts, "schedules": schedules,
+        "standard_sections": services.available_sections(), **context})
 
 
 def redirect(message, error=False, path="/admin"):
@@ -186,7 +191,7 @@ def edition_page(request, day=None, section=None):
     if section is not None and section not in sections:
         raise HTTPException(404, "Section not found")
     ranked = [article for article in articles if article["front_rank"] is not None]
-    ranking_available = len(ranked) == min(3, len(articles)) and bool(ranked)
+    ranking_available = len(ranked) == min(3, len({article["source_url"] for article in articles})) and bool(ranked)
     front_stories = sorted(ranked, key=lambda article: article["front_rank"]) if ranking_available else articles[:3]
     return render(request, "edition.html", edition=edition, articles=articles, exploration=exploration,
                   dates=dates, forecasts=forecasts, languages=reader.LANGUAGES,
@@ -258,12 +263,10 @@ def admin(request: Request):
         feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
         discovered = conn.execute("""SELECT s.*, EXISTS(SELECT 1 FROM feeds f WHERE f.url = s.url) AS added
                                    FROM source_suggestions s ORDER BY rowid""").fetchall()
-        jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
-                               OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall()
         schedules = section_schedule_map(conn)
     return render(request, "admin.html", feeds=feeds, status=services.status,
                   key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=discovered,
-                  jobs=jobs, schedules=schedules, standard_sections=services.available_sections())
+                  schedules=schedules, standard_sections=services.available_sections())
 
 
 @app.get("/admin/jobs", response_class=HTMLResponse)
@@ -300,6 +303,13 @@ async def add_instrument(request: Request):
     name = str(form.get("name", "")).strip()
     if not finance.valid_symbol(symbol) or not name or len(name) > 100:
         return redirect("Enter a valid ticker and a name of up to 100 characters.", True)
+    try:
+        prices = await run_in_threadpool(finance.fetch_prices, symbol)
+    except ValueError as exc:
+        return redirect(str(exc) + " Instrument was not added.", True)
+    except requests.RequestException:
+        log.exception("Instrument validation failed for %s", symbol)
+        return redirect("Market provider unavailable. Instrument was not added; try again later.", True)
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM instruments WHERE symbol = ?", (symbol,)).fetchone():
@@ -307,7 +317,9 @@ async def add_instrument(request: Request):
         if conn.execute("SELECT COUNT(*) FROM instruments").fetchone()[0] >= 20:
             return redirect("You can track up to 20 instruments.", True)
         conn.execute("INSERT INTO instruments (symbol, name) VALUES (?, ?)", (symbol, name))
-    return redirect("Instrument added. Check its chart to verify the ticker.")
+        conn.execute("INSERT INTO price_cache VALUES (?, ?, ?)",
+                     (symbol, datetime.now(timezone.utc).isoformat(), json.dumps(prices)))
+    return redirect(f"Validated {symbol}: latest available close {prices[-1]['close']} on {prices[-1]['date']}. Instrument added.")
 
 
 @app.post("/admin/instruments/{symbol}/delete")
@@ -335,7 +347,7 @@ async def add_location(request: Request):
         if conn.execute("SELECT 1 FROM locations WHERE latitude = ? AND longitude = ?", (latitude, longitude)).fetchone():
             return redirect("That location is already saved.", True)
         conn.execute("INSERT INTO locations (name, latitude, longitude) VALUES (?, ?, ?)", (name, latitude, longitude))
-    return redirect("Location added. Generate an edition to include its weather and local relevance.")
+    return redirect("Location added. Rebuild the front page for its weather; regenerate Local News for local relevance.")
 
 
 @app.post("/admin/locations/{location_id}/delete")
@@ -377,7 +389,7 @@ async def save_settings(request: Request):
         count = int(values["articles_per_feed"])
         topics = [part.strip() for part in values["interests"].split(",")]
         if not (1 <= count <= 50 and all(values.values()) and all(topics)
-                and all(len(topic) <= 100 and topic != services.FRONT_PAGE_JOB for topic in topics)):
+                and all(len(topic) <= 100 and topic not in services.SYSTEM_JOBS for topic in topics)):
             raise ValueError()
     except ValueError:
         return redirect("Enter valid settings, sections of up to 100 characters and 1–50 articles per feed.", True)
@@ -516,7 +528,13 @@ def preview_feed(request: Request, feed_id: int):
 @app.post("/admin/generate")
 def generate_now():
     services.start_edition_generation()
-    return redirect("Sections and front page queued. This page will refresh while they run.")
+    return redirect("Generation jobs queued. Open Job overview for progress.")
+
+
+@app.post("/admin/frontpage/generate")
+def generate_frontpage_now():
+    services.start_generation(services.FRONT_PAGE_JOB)
+    return redirect("Weather refresh and front page queued from saved data. No Gemini calls are needed.")
 
 
 @app.post("/admin/sections/{section}/generate")
@@ -537,7 +555,7 @@ async def add_section(request: Request):
     form = await request.form()
     raw_section = str(form.get("section", "")).strip()
     if (not raw_section or len(raw_section) > 100 or "," in raw_section
-            or raw_section == services.FRONT_PAGE_JOB or any(ord(char) < 32 for char in raw_section)):
+            or raw_section in services.SYSTEM_JOBS or any(ord(char) < 32 for char in raw_section)):
         return redirect("Enter a section name of 1 to 100 printable characters.", True)
     section = services.canonical_section(raw_section)
     if section.casefold() in {name.casefold() for name in services.available_sections()}:

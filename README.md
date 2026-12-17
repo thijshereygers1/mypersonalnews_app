@@ -96,7 +96,7 @@ https://raw.githubusercontent.com/thijshereygers1/mypersonalnews_app/main/docker
 
 This file uses literal image, port, and volume values because CasaOS's Compose importer does not resolve Docker Compose variable interpolation in those fields. The regular `docker-compose.yml` remains configurable with `.env` for Docker Compose users.
 
-1. Open **App Store → Custom Install** (the wording may vary by CasaOS version) and import the URL above. The template uses image tag `2026-12-17-beta4`; change the tag in CasaOS to select another published version.
+1. Open **App Store → Custom Install** (the wording may vary by CasaOS version) and import the URL above. The template uses image tag `2026-12-17-beta5`; change the tag in CasaOS to select another published version.
 2. Add a TCP port mapping: host `8080` to container `8080`. Choose a different unused host port if needed, and set the dashboard web UI port to that host port.
 3. Add a volume mapping: host `/DATA/AppData/daily-newsletter` to container `/data`. Ensure the host directory is writable by the container; this is where the database persists.
 4. The CasaOS template defaults to `ADMIN_USERNAME=admin` and `ADMIN_PASSWORD=admin`. Change the password to a long, unique value before installing, especially if the app will be reachable by other devices. Optionally set `GEMINI_API_KEY`, or enter the key later in the admin portal.

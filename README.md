@@ -1,0 +1,1 @@
+# mypersonalnews_app

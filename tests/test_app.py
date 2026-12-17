@@ -26,6 +26,9 @@ class NewsletterTests(unittest.TestCase):
         self.env.start()
         self.fill = patch("app.services.section_candidates", return_value=[])
         self.fill.start()
+        self.real_fetch_article_text = services.fetch_article_text
+        self.source_text = patch("app.services.fetch_article_text", return_value="Full source text.")
+        self.source_text_mock = self.source_text.start()
         self.client = TestClient(app)
         self.client.__enter__()
         with db.connect() as conn:
@@ -38,6 +41,7 @@ class NewsletterTests(unittest.TestCase):
         self.client.__exit__(None, None, None)
         self.env.stop()
         self.fill.stop()
+        self.source_text.stop()
         db.DB_PATH = self.old_path
         self.directory.cleanup()
 
@@ -82,7 +86,7 @@ class NewsletterTests(unittest.TestCase):
                 row = conn.execute("SELECT name, kind FROM feeds").fetchone()
                 self.assertEqual((row["name"], row["kind"]), ("Existing", "feed"))
                 self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Old story")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 13)
                 self.assertEqual(conn.execute("SELECT image_url, source_description FROM articles").fetchone()[:], ("", ""))
                 self.assertIsNone(conn.execute("SELECT front_rank FROM articles").fetchone()[0])
                 self.assertEqual(conn.execute("SELECT title, frontpage_score FROM source_articles").fetchone()[:], ("Old story", 0))
@@ -105,6 +109,28 @@ class NewsletterTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_articles").fetchone()[0], 2)
             self.assertEqual(conn.execute("SELECT description, feed_url FROM source_articles WHERE title = 'Unselected'").fetchone()[:],
                              ("Original excerpt", "https://example.com/feed"))
+
+    def test_source_text_origin_upgrade_preserves_existing_text(self):
+        legacy_path = Path(self.directory.name) / "origin-upgrade.db"
+        with sqlite3.connect(legacy_path) as conn:
+            conn.execute("CREATE TABLE editions (id INTEGER PRIMARY KEY, date TEXT NOT NULL UNIQUE, title TEXT NOT NULL, intro TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+            conn.execute("INSERT INTO editions (date, title, intro) VALUES ('2026-01-01', 'Previous', 'Intro')")
+            conn.execute("""CREATE TABLE articles (id INTEGER PRIMARY KEY, edition_id INTEGER NOT NULL REFERENCES editions(id),
+                            category TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, why_it_matters TEXT NOT NULL,
+                            source_name TEXT NOT NULL, source_url TEXT NOT NULL, source_text TEXT NOT NULL DEFAULT '')""")
+            conn.execute("INSERT INTO articles VALUES (1, 1, 'Science', 'Story', 'Summary', 'Impact', 'News', 'https://example.com/story', 'Retained text')")
+            conn.execute("PRAGMA user_version = 12")
+        original_path = db.DB_PATH
+        try:
+            db.DB_PATH = legacy_path
+            db.initialize()
+            db.initialize()
+            with db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT source_text, source_text_origin FROM articles").fetchone()[:],
+                                 ("Retained text", ""))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 13)
+        finally:
+            db.DB_PATH = original_path
 
     def test_feeds_and_settings(self):
         self.assertEqual(self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"}).status_code, 303)
@@ -268,6 +294,7 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT state FROM generation_jobs WHERE id = ?", (job["id"],)).fetchone()[0], "done")
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM generation_checkpoints").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT source_text FROM articles").fetchone()[0], "Full source text.")
         self.assertIn("Saved", self.client.get("/").text)
 
     def test_completed_digest_reused_only_for_matching_inputs(self):
@@ -301,6 +328,7 @@ class NewsletterTests(unittest.TestCase):
             self.assertIn("New sports", titles)
             self.assertNotIn("Old sports", titles)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM reader_content").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT source_text FROM articles WHERE title = 'New sports'").fetchone()[0], "Full source text.")
         with patch("app.services.cached_source", return_value=[]), patch("app.services.fill_section", return_value=[]):
             with self.assertRaises(services.GenerationError):
                 services.generate_section("Sports", "2026-01-01")
@@ -336,7 +364,9 @@ class NewsletterTests(unittest.TestCase):
                                      VALUES ('Sports', ?, 'retry', ?)""",
                                   (now.date().isoformat(), (now + timedelta(hours=1)).isoformat())).lastrowid
         self.assertFalse(services.dispatch_generation())
-        self.assertEqual(self.post(f"/admin/jobs/{job_id}/cancel", {}).status_code, 303)
+        cancelled = self.post(f"/admin/jobs/{job_id}/cancel", {})
+        self.assertEqual(cancelled.status_code, 303)
+        self.assertTrue(cancelled.headers["location"].startswith("/admin/jobs?"))
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT state FROM generation_jobs WHERE id = ?", (job_id,)).fetchone()[0], "cancelled")
         self.assertEqual(self.post("/admin/sections/Unknown/generate", {}).status_code, 404)
@@ -581,6 +611,9 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT title, frontpage_score FROM exploration_articles").fetchone()[:], ("Garden", 25))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM articles WHERE edition_id = ?", (edition_id,)).fetchone()[0], 1)
+            discovery_id = conn.execute("SELECT id FROM exploration_articles").fetchone()[0]
+        self.assertEqual(self.client.post(f"/reader/{edition_id}/expand/x{discovery_id}", headers=self.origin).json(),
+                         {"text": "Full source text."})
 
     def test_scheduled_edition_builds_sections_then_front_page(self):
         with db.connect() as conn:
@@ -627,8 +660,8 @@ class NewsletterTests(unittest.TestCase):
 
     def test_admin_can_add_and_remove_sections(self):
         page = self.client.get("/admin", auth=self.auth).text
-        self.assertIn('action="/admin/sections/add"', page)
-        self.assertIn('action="/admin/sections/remove"', page)
+        self.assertIn('action="/admin/sections/add#sections"', page)
+        self.assertIn('action="/admin/sections/remove#sections"', page)
         self.assertEqual(self.post("/admin/sections/add", {"section": " Science & Tech "}).status_code, 303)
         self.assertIn("Science & Tech", services.available_sections())
         with patch("app.services.start_generation", return_value=True) as start:
@@ -723,6 +756,50 @@ class NewsletterTests(unittest.TestCase):
         self.post("/admin/instruments/AAPL.US/delete", {})
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM price_cache").fetchone()[0], 0)
+
+    def test_instrument_search_filters_and_maps_only_known_us_exchanges(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([json.dumps({"quotes": [
+            {"symbol": "AAPL", "shortname": "Apple Inc.", "quoteType": "EQUITY", "exchange": "NMS", "exchDisp": "NASDAQ"},
+            {"symbol": "VWCE.DE", "shortname": "Vanguard ETF", "quoteType": "ETF", "exchange": "GER", "exchDisp": "Xetra"},
+            {"symbol": "ASML.AS", "shortname": "ASML", "quoteType": "EQUITY", "exchange": "AMS", "exchDisp": "Amsterdam"},
+            {"symbol": "ABC.BR", "shortname": "Belgian Company", "quoteType": "EQUITY", "exchange": "BRU", "exchDisp": "Brussels"},
+            {"symbol": "^INDEX", "shortname": "Index", "quoteType": "INDEX", "exchange": "NYQ"},
+            {"symbol": "BAD", "quoteType": "EQUITY", "exchange": "NMS"},
+        ]}).encode()])
+        with patch("app.finance.requests.get", return_value=response) as get:
+            matches = finance.search_instruments("Apple")
+        self.assertEqual([match["symbol"] for match in matches], ["AAPL", "VWCE.DE", "ASML.AS", "ABC.BR"])
+        self.assertEqual(matches[0]["suggested"], "AAPL.US")
+        self.assertEqual(matches[1]["suggested"], "VWCE.DE")
+        self.assertEqual(matches[2]["suggested"], "ASML.NL")
+        self.assertEqual(matches[3]["suggested"], "")
+        self.assertEqual(get.call_args.kwargs["params"]["q"], "Apple")
+        with patch("app.finance.search_instruments", return_value=matches):
+            page = self.post("/admin/instruments/search", {"query": "Apple"})
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('value="AAPL.US"', page.text)
+        self.assertIn("Vanguard ETF", page.text)
+        self.assertIn("may differ from ABC.BR", page.text)
+        with patch("app.finance.fetch_prices", return_value=[{"date": "2026-01-01", "close": 5.0}]):
+            self.post("/admin/instruments", {"symbol": "AAPL.US", "name": "Apple Inc."})
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT symbol, name FROM instruments").fetchone()[:], ("AAPL.US", "Apple Inc."))
+
+    def test_instrument_search_empty_invalid_and_unavailable(self):
+        with patch("app.finance.search_instruments", return_value=[]) as search:
+            self.assertIn("No stocks or ETFs found", self.post("/admin/instruments/search", {"query": "unknown"}).text)
+            self.assertIn("Enter 2 to 100 characters", self.post("/admin/instruments/search", {"query": "x"}).text)
+            self.assertEqual(search.call_count, 1)
+        with patch("app.finance.search_instruments", side_effect=requests.Timeout()):
+            self.assertIn("Instrument search is unavailable", self.post("/admin/instruments/search", {"query": "Apple"}).text)
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([b'{"unexpected": true}'])
+        with patch("app.finance.requests.get", return_value=response), self.assertRaises(ValueError):
+            finance.search_instruments("Apple")
+        self.assertEqual(self.client.post("/admin/instruments/search", data={"query": "Apple"}, headers=self.origin).status_code, 401)
 
     def test_invalid_or_unavailable_instruments_are_not_saved(self):
         response = MagicMock()
@@ -910,8 +987,10 @@ class NewsletterTests(unittest.TestCase):
             conn.execute("UPDATE settings SET value = '1' WHERE key = 'exploration_enabled'")
             conn.execute("UPDATE settings SET value = 'Science' WHERE key = 'interests'")
             conn.execute("INSERT INTO exploration_feedback VALUES (?, ?, 0)", ("https://old.example/article", "Old topic"))
-        regular = [{"title": "Science story", "url": "https://example.com/science", "description": "Science news"}]
-        discovery = [{"title": "City gardening", "url": "https://news.google.com/articles/garden", "description": "A garden"}]
+        regular = [{"title": "Science story", "url": "https://example.com/science", "description": "Science news",
+                    "feed_text": "Regular full feed content"}]
+        discovery = [{"title": "City gardening", "url": "https://news.google.com/articles/garden", "description": "A garden",
+                      "feed_text": "Discovery full feed content"}]
         responses = [
             SimpleNamespace(text='{"intro":"Hello","stories":[{"source_index":0,"category":"Science","title":"Science story","summary":"Summary","why_it_matters":"Impact"}]}'),
             SimpleNamespace(text='{"topics":["Science","Old topic","Urban gardening","Urban gardening"]}'),
@@ -920,6 +999,8 @@ class NewsletterTests(unittest.TestCase):
         with patch("app.services.genai.Client") as client, patch("app.services.fetch_feed", side_effect=[regular, discovery]) as fetch:
             client.return_value.models.generate_content.side_effect = responses
             result = services.generate()
+            prompts = [call.kwargs["contents"] for call in client.return_value.models.generate_content.call_args_list]
+            self.assertTrue(all("full feed content" not in prompt for prompt in prompts))
         self.assertNotIn("Exploration failed", result)
         self.assertEqual(fetch.call_count, 2)
         self.assertTrue(fetch.call_args_list[1].args[0].startswith("https://news.google.com/rss/search?"))
@@ -1216,7 +1297,7 @@ class NewsletterTests(unittest.TestCase):
                 VALUES (?, 'Forests', 'Trees', 'Summary', 'Impact', 'https://example.com/explore',
                         'Google News: Forests', 'https://news.google.com/rss/search?q=forests')""", (edition_id,))
         page = self.client.get("/archive/2026-01-01").text
-        self.assertIn('action="/admin/exploration/1/feedback"', page)
+        self.assertIn('action="/admin/exploration/1/feedback#section-explore"', page)
         self.assertIn("Admin sign-in required.", page)
         self.assertNotIn("Forests", page)
         response = self.post("/admin/exploration/1/feedback", {"vote": "interested", "return_to_edition": "1"})
@@ -1311,37 +1392,149 @@ class NewsletterTests(unittest.TestCase):
             conn.execute("UPDATE editions SET created_at = 'new-version' WHERE id = ?", (edition_id,))
         self.assertEqual(self.client.post(url + "?version=old-version", headers=self.origin).status_code, 400)
 
-    def test_expand_uses_source_material_caches_and_supports_language(self):
+    def test_expand_returns_saved_source_not_legacy_ai_cache(self):
         edition_id = self.insert_reader_edition()
         url = f"/reader/{edition_id}/expand/a1?language=nl"
+        with db.connect() as conn:
+            conn.execute("UPDATE articles SET source_text = ? WHERE edition_id = ?", ("Original\n\nFull article.", edition_id))
+            conn.execute("INSERT INTO reader_content VALUES (?, 'expand:a1:nl', ?)", (edition_id, '{"text":"AI text"}'))
         with patch("app.reader.genai.Client") as client:
-            client.return_value.models.generate_content.return_value.text = '{"text":"Een langere uitleg."}'
             response = self.client.post(url, headers=self.origin)
-            self.assertEqual(response.json(), {"text": "Een langere uitleg."})
-            prompt = client.return_value.models.generate_content.call_args_list[0].kwargs["contents"]
-            self.assertIn("Scientists report", prompt)
-            self.assertIn("language code nl", prompt)
-            self.assertEqual(self.client.post(url, headers=self.origin).status_code, 200)
-            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+            self.assertEqual(response.json(), {"text": "Original\n\nFull article."})
+            client.assert_not_called()
+        self.assertEqual(self.client.post(url + "&version=old", headers=self.origin).status_code, 400)
+        self.assertEqual(self.client.post(f"/reader/{edition_id}/expand/a999", headers=self.origin).status_code, 400)
         with db.connect() as conn:
             conn.execute("DELETE FROM editions")
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM reader_content").fetchone()[0], 0)
         self.assertEqual(self.client.post(url, headers=self.origin).status_code, 400)
 
-    def test_expansion_reused_across_editions_with_matching_source_material(self):
-        first = self.insert_reader_edition()
+    def test_unavailable_expansion_does_not_use_ai_or_fetch(self):
+        edition_id = self.insert_reader_edition()
+        page = self.client.get("/archive/2026-01-01").text
+        self.assertIn('data-story="a1" data-source-available="false"', page)
+        self.assertIn("Source text unavailable for this edition; use the source link.", page)
+        self.assertIn('aria-controls="expanded-a1" disabled', page)
         with patch("app.reader.genai.Client") as client:
-            client.return_value.models.generate_content.return_value.text = '{"text":"An explanation."}'
-            self.assertEqual(self.client.post(f"/reader/{first}/expand/a1", headers=self.origin).status_code, 200)
-            with db.connect() as conn:
-                second = conn.execute("INSERT INTO editions (date, title, intro) VALUES ('2026-01-02', 'Next', 'Intro')").lastrowid
-                article_id = conn.execute("""INSERT INTO articles
-                    (edition_id, category, title, summary, why_it_matters, source_name, source_url, source_description)
-                    SELECT ?, category, title, summary, why_it_matters, source_name, source_url, source_description
-                    FROM articles WHERE edition_id = ?""", (second, first)).lastrowid
-            result = self.client.post(f"/reader/{second}/expand/a{article_id}", headers=self.origin)
-            self.assertEqual(result.json(), {"text": "An explanation."})
-            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+            result = self.client.post(f"/reader/{edition_id}/expand/a1", headers=self.origin)
+            self.assertEqual(result.status_code, 400)
+            self.assertIn("unavailable", result.text)
+            client.assert_not_called()
+        self.source_text_mock.assert_not_called()
+
+    def test_article_extraction_and_failure(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.url = "https://example.com/story"
+        response.headers = {"Content-Type": "text/html"}
+        response.encoding = "utf-8"
+        response.iter_content.return_value = iter([b'<nav>Menu</nav><article><h2>Heading</h2>'
+                                                   b'<p>First <b>paragraph</b>.</p><aside>Ads</aside>'
+                                                   b'<script>bad()</script><p>Second paragraph.</p></article>'])
+        with patch("app.services.requests.get", return_value=response):
+            text = self.real_fetch_article_text("https://example.com/story")
+        self.assertEqual(text, "Heading\n\nFirst paragraph.\n\nSecond paragraph.")
+        response.iter_content.return_value = iter([
+            b'<script type="application/ld+json">{"@graph":[{"articleBody":"Full structured body."}]}</script>'])
+        with patch("app.services.requests.get", return_value=response):
+            self.assertEqual(self.real_fetch_article_text("https://example.com/story"), "Full structured body.")
+        with patch("app.services.fetch_article_text", side_effect=requests.ConnectionError("offline")):
+            item = {"url": "https://example.com/story"}
+            services.cache_selected_text([item])
+            self.assertEqual(item["source_text"], "")
+
+    def test_feed_body_fallback_is_saved_with_provenance_without_sending_it_to_gemini(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([
+            b'<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>'
+            b'<item><title>News</title><link>https://example.com/story</link><description>Summary only</description>'
+            b'<content:encoded><![CDATA[<p>First unique feed paragraph.</p><p>Second paragraph.</p>]]></content:encoded>'
+            b'</item></channel></rss>'])
+        result = '{"intro":"Intro","stories":[{"source_index":0,"category":"Sports","title":"Story","summary":"Summary","why_it_matters":"Impact"}]}'
+        with patch("app.services.requests.get", return_value=response), \
+                patch("app.services.fetch_article_text", side_effect=requests.Timeout("offline")), \
+                patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = result
+            services.generate_section("Sports", "2026-01-01")
+            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            self.assertNotIn("First unique feed paragraph", prompt)
+            self.assertIn("Summary only", prompt)
+        with db.connect() as conn:
+            story = conn.execute("SELECT id, edition_id, source_text, source_text_origin FROM articles").fetchone()
+            self.assertEqual(story["source_text"], "First unique feed paragraph.\n\nSecond paragraph.")
+            self.assertEqual(story["source_text_origin"], "feed")
+        page = self.client.get("/archive/2026-01-01/sections?section=Sports").text
+        self.assertIn("Text supplied by the source feed", page)
+        expanded = self.client.post(f"/reader/{story['edition_id']}/expand/a{story['id']}", headers=self.origin)
+        self.assertEqual(expanded.json(), {"text": story["source_text"]})
+
+    def test_feed_fallback_uses_only_inline_content_and_page_text_takes_precedence(self):
+        self.assertEqual(services.feed_article_text({"summary": "Only a summary"}), "")
+        self.assertEqual(services.feed_article_text({"content": [{"src": "https://example.com/body",
+                                                                  "type": "text/html", "value": "Not inline"}]}), "")
+        self.assertEqual(services.feed_article_text({"content": [{"type": "text/plain", "value": "One\nTwo"}]}),
+                         "One\n\nTwo")
+        self.assertEqual(services.feed_article_text({"content": [{"type": "text/html",
+            "value": "<p>Body</p><script>hidden</script><p>More</p>"}]}), "Body\n\nMore")
+        items = [{"url": "https://example.com/story", "feed_text": "First feed"},
+                 {"url": "https://example.com/story", "feed_text": "Second feed"}]
+        with patch("app.services.fetch_article_text", side_effect=requests.Timeout()) as fetch:
+            services.cache_selected_text(items)
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual([(item["source_text"], item["source_text_origin"]) for item in items],
+                         [("First feed", "feed"), ("Second feed", "feed")])
+        with patch("app.services.fetch_article_text", return_value="Publisher page"):
+            services.cache_selected_text(items)
+        self.assertEqual([(item["source_text"], item["source_text_origin"]) for item in items],
+                         [("Publisher page", "page"), ("Publisher page", "page")])
+
+    def test_extracts_primary_article_without_related_or_hidden_content(self):
+        html = """<html><body>
+        <article><h2>Related story</h2><p>Unrelated facts.</p></article>
+        <article><h1>Main headline</h1><p>First <b>real</b> paragraph.</p>
+        <div hidden><p>Hidden promotion.</p></div><div aria-hidden="true">Hidden controls</div>
+        <div role="navigation">Links</div><article><h2>Embedded related story</h2><p>Not the article.</p></article>
+        <p>Final paragraph.</p></article></body></html>"""
+        self.assertEqual(services.extract_article_text(html, "https://example.com/story"),
+                         "Main headline\n\nFirst real paragraph.\n\nFinal paragraph.")
+        html = ('<article><h1>Main headline</h1><p>Main report.</p></article>'
+                '<article><div itemprop="articleBody"><p>Related report.</p></div></article>')
+        self.assertEqual(services.extract_article_text(html, "https://example.com/story"),
+                         "Main headline\n\nMain report.")
+
+    def test_extraction_selects_semantic_or_matching_structured_article(self):
+        body = """<main><div itemprop="articleBody"><p>Body first.</p><p>Body second.</p></div>
+                  <article><h2>Related</h2><p>Unrelated.</p></article></main>"""
+        self.assertEqual(services.extract_article_text(body, "https://example.com/story"), "Body first.\n\nBody second.")
+        data = {"@graph": [
+            {"@type": "NewsArticle", "url": "https://example.com/other", "articleBody": "Wrong story."},
+            {"@type": "NewsArticle", "mainEntityOfPage": {"@id": "https://example.com/story#page"},
+             "articleBody": "Correct story."}]}
+        html = '<script type="application/ld+json">' + json.dumps(data) + '</script>'
+        self.assertEqual(services.extract_article_text(html, "https://example.com/story"), "Correct story.")
+        self.assertEqual(services.extract_article_text("<main><p>One.</p><p>Two.</p></main>",
+                                                       "https://example.com/story"), "One.\n\nTwo.")
+
+    def test_ambiguous_related_articles_are_not_presented_as_source(self):
+        html = "<article><p>First story.</p></article><article><p>Second story.</p></article>"
+        with self.assertRaisesRegex(ValueError, "unambiguous"):
+            services.extract_article_text(html, "https://example.com/story")
+        html = ('<script type="application/ld+json">'
+                '{"url":"https://example.com/other","articleBody":"Other story."}</script>')
+        with self.assertRaisesRegex(ValueError, "unambiguous"):
+            services.extract_article_text(html, "https://example.com/story")
+
+    def test_source_page_decodes_declared_charset_instead_of_http_default(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.url = "https://example.com/story"
+        response.headers = {"Content-Type": "text/html"}
+        response.encoding = "ISO-8859-1"
+        response.iter_content.return_value = iter(['<meta charset="utf-8"><article><p>Nieuws uit België</p></article>'.encode()])
+        with patch("app.services.requests.get", return_value=response):
+            self.assertEqual(self.real_fetch_article_text(response.url), "Nieuws uit België")
 
     def test_incomplete_translation_and_regeneration_do_not_cache(self):
         edition_id = self.insert_reader_edition()
@@ -1356,11 +1549,11 @@ class NewsletterTests(unittest.TestCase):
         def regenerate(**kwargs):
             with db.connect() as conn:
                 conn.execute("UPDATE articles SET summary = 'New facts' WHERE edition_id = ?", (edition_id,))
-            return SimpleNamespace(text='{"text":"An explanation of the old story"}')
+            return SimpleNamespace(text='{"intro":"Intro","stories":[{"key":"a1","title":"T","summary":"S","why_it_matters":"W"}]}')
 
         with patch("app.reader.genai.Client") as client:
             client.return_value.models.generate_content.side_effect = regenerate
-            response = self.client.post(f"/reader/{edition_id}/expand/a1", headers=self.origin)
+            response = self.client.post(url, headers=self.origin)
             self.assertEqual(response.status_code, 400)
             self.assertIn("changed", response.text)
         with db.connect() as conn:
@@ -1370,11 +1563,11 @@ class NewsletterTests(unittest.TestCase):
         edition_id = self.insert_reader_edition()
         with patch("app.reader.genai.Client") as client:
             client.return_value.models.generate_content.side_effect = errors.ServerError(503, {"error": {"message": "busy"}})
-            response = self.client.post(f"/reader/{edition_id}/expand/a1", headers=self.origin)
+            response = self.client.post(f"/reader/{edition_id}/translate/nl", headers=self.origin)
             self.assertEqual(response.status_code, 503)
             self.assertIn("temporarily unavailable", response.text)
             self.assertFalse(reader.content_lock.locked())
-            response = self.client.post(f"/reader/{edition_id}/expand/a1", headers=self.origin)
+            response = self.client.post(f"/reader/{edition_id}/translate/nl", headers=self.origin)
             self.assertEqual(response.status_code, 400)
             self.assertIn("five seconds", response.text)
             self.assertEqual(client.return_value.models.generate_content.call_count, 1)

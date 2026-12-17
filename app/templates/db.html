@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block scroll_scope %}database{% endblock %}
 {% block content %}
 <p><a href="/admin">← Admin</a></p><h1>Database browser</h1><p>Database size: {{ size }} bytes. Browse up to 50 rows per page; the stored API key is hidden.</p>
 <div class="actions">{% for name in tables %}<a class="button secondary" href="/admin/db?table={{ name }}">{{ name }} ({{ counts[name] }})</a>{% endfor %}</div>

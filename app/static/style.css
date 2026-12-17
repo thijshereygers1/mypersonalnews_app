@@ -156,6 +156,9 @@ button:disabled { opacity: .6; cursor: wait; }
 .danger { margin-top: 12px; background: #a73535; }
 .danger:hover { background: #872727; }
 .banner { margin: 18px 0; padding: 14px 18px; border: 1px solid #d8e2f5; border-radius: 12px; background: #e8eef9; }
+main > .banner { position: sticky; top: 80px; z-index: 4; }
+.instrument-result { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+.instrument-result label { flex: 1 1 200px; }
 .success { border-color: #ccebd3; background: #e7f7eb; }
 .error { border-color: #f3d1d1; background: #ffeded; color: #8e2626; }
 .search { margin: 28px 0; }

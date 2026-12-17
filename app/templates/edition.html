@@ -1,7 +1,8 @@
 {% extends "base.html" %}
+{% block scroll_scope %}{% if edition %}edition-{{ edition.id }}{% endif %}{% endblock %}
 {% block body_class %}newspaper-page{% endblock %}
 {% macro article(story, prefix) %}
-<article class="news-story" data-story="{{ prefix }}{{ story.id }}">
+<article class="news-story" data-story="{{ prefix }}{{ story.id }}" data-source-available="{{ 'true' if story.source_text else 'false' }}">
 {% if story.image_url %}
 <figure><img src="{{ story.image_url }}" alt="" loading="lazy" referrerpolicy="no-referrer"><figcaption>Image via {{ story.source_name if prefix == "a" else "Google News" }}</figcaption></figure>
 {% endif %}
@@ -10,17 +11,17 @@
 <p data-field="summary">{{ story.summary }}</p>
 <p class="impact"><strong>Why it matters:</strong> <span data-field="why_it_matters">{{ story.why_it_matters }}</span></p>
 <div class="story-actions">
-<button type="button" class="expand secondary" aria-expanded="false" aria-controls="expanded-{{ prefix }}{{ story.id }}">Expand</button>
+<button type="button" class="expand secondary" aria-expanded="false" aria-controls="expanded-{{ prefix }}{{ story.id }}" {% if not story.source_text %}disabled{% endif %}>Expand</button>
 <a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer">Read source: {{ story.source_name if prefix == "a" else "Google News" }} ↗</a>
 </div>
 <div id="expanded-{{ prefix }}{{ story.id }}" class="expanded" hidden>
-<p class="expansion-note">AI-generated explanation based on supplied source material, not the publisher's full article. Verify details at the source.</p>
-<div class="expanded-text"></div>
+<p class="expansion-note">{% if story.source_text_origin == 'feed' %}Text supplied by the source feed{% elif story.source_text_origin == 'page' %}Text extracted from the source page{% else %}Source text{% endif %}, saved at generation time in its original language. It may be incomplete.</p>
+<div class="expanded-text" lang="" dir="auto"></div>
 </div>
-<p class="story-status" role="status"></p>
+<p class="story-status" role="status">{% if not story.source_text %}Source text unavailable for this edition; use the source link.{% endif %}</p>
 {% if prefix == "x" %}
 {% if story.interested is none %}
-<form method="post" action="/admin/exploration/{{ story.id }}/feedback" class="discovery-vote">
+<form method="post" action="/admin/exploration/{{ story.id }}/feedback#section-explore" class="discovery-vote">
 <input type="hidden" name="return_to_edition" value="1">
 <span>Was this article interesting? <small>Admin sign-in required.</small></span>
 <div class="story-actions"><button name="vote" value="interested">Interesting</button><button name="vote" value="not_interested">Not interesting</button></div>
@@ -62,7 +63,7 @@
 {% if forecasts %}<a href="{{ front_url }}#section-weather">Weather</a>{% endif %}
 </nav>
 <p id="reader-status" role="status"></p>
-<p class="translation-note">Translation and expansion use AI and may contain errors. New requests are shared and cached for this edition.</p>
+<p class="translation-note">Translation uses AI and may contain errors. Expanded source text is not translated.</p>
 <noscript><p>Enable JavaScript to translate or expand articles. The published edition and source links remain available below.</p></noscript>
 <div id="edition-copy">
 {% if section %}

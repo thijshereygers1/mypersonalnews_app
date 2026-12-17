@@ -145,7 +145,7 @@ def initialize():
             conn.execute("ALTER TABLE feeds ADD COLUMN kind TEXT NOT NULL DEFAULT 'feed'")
         for table in ("articles", "exploration_articles"):
             columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-            for column in ("image_url", "source_description", "source_date"):
+            for column in ("image_url", "source_description", "source_date", "source_text", "source_text_origin"):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             if "frontpage_score" not in columns:
@@ -197,7 +197,7 @@ def initialize():
                     }], "")
                     conn.execute("UPDATE source_articles SET frontpage_score = MAX(frontpage_score, ?) WHERE source_url = ?",
                                  (row["frontpage_score"], row["source_url"]))
-        conn.execute("PRAGMA user_version = 11")
+        conn.execute("PRAGMA user_version = 13")
 
 
 def _archive_sources(conn, items, feed_url):

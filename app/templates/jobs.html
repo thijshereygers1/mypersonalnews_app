@@ -1,11 +1,12 @@
 {% extends "base.html" %}
+{% block scroll_scope %}jobs{% endblock %}
 {% macro job_name(section) %}{{ {"__front_page__": "Front page", "__discovery__": "Discovery", "__weather__": "Weather"}.get(section, section or "Full edition") }}{% endmacro %}
 {% block content %}
 <p><a href="/admin">← Admin</a></p><h1>Job overview</h1>
 <p>Jobs run one at a time. Gemini jobs run in order; queued weather and front-page jobs can bypass a deferred Gemini job. Front pages use stored article scores without external requests. Times are UTC.</p>
-<h2>Queued and running jobs</h2>
+<h2 id="queued-jobs">Queued and running jobs</h2>
 {% if queued %}<table><thead><tr><th>ID</th><th>Job</th><th>Edition</th><th>State</th><th>Queued</th><th>Next run</th><th>Attempts</th><th>Message</th><th></th></tr></thead><tbody>
-{% for job in queued %}<tr><td>{{ job.id }}</td><td>{{ job_name(job.section) }}</td><td>{{ job.edition_date }}</td><td>{{ job.state }}</td><td>{{ job.created_at or "—" }}</td><td>{{ job.next_at }}</td><td>{{ job.attempts }}</td><td>{{ job.message }}</td><td>{% if job.state in ("retry", "queued") %}<form method="post" action="/admin/jobs/{{ job.id }}/cancel"><button class="secondary">Cancel job</button></form>{% endif %}</td></tr>{% endfor %}
+{% for job in queued %}<tr><td>{{ job.id }}</td><td>{{ job_name(job.section) }}</td><td>{{ job.edition_date }}</td><td>{{ job.state }}</td><td>{{ job.created_at or "—" }}</td><td>{{ job.next_at }}</td><td>{{ job.attempts }}</td><td>{{ job.message }}</td><td>{% if job.state in ("retry", "queued") %}<form method="post" action="/admin/jobs/{{ job.id }}/cancel#queued-jobs"><button class="secondary">Cancel job</button></form>{% endif %}</td></tr>{% endfor %}
 </tbody></table>{% else %}<p>No jobs are queued.</p>{% endif %}
 <h2>Job history</h2>
 {% if history %}<table><thead><tr><th>ID</th><th>Job</th><th>Edition</th><th>Result</th><th>Queued</th><th>Started</th><th>Finished</th><th>Attempts</th><th>Message</th></tr></thead><tbody>

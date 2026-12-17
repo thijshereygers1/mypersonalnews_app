@@ -17,6 +17,7 @@
   let language = "original";
   let busy = false;
   const expansions = new Map();
+  const unavailableMessage = "Source text unavailable for this edition; use the source link.";
   paper.querySelectorAll("img").forEach(image => {
     const hide = () => { image.closest("figure").hidden = true; };
     image.addEventListener("error", hide);
@@ -36,7 +37,9 @@
   function setBusy(value) {
     busy = value;
     selector.disabled = value;
-    articles.forEach(article => { article.querySelector(".expand").disabled = value; });
+    articles.forEach(article => {
+      article.querySelector(".expand").disabled = value || article.dataset.sourceAvailable !== "true";
+    });
   }
 
   selector.addEventListener("change", async () => {
@@ -62,7 +65,8 @@
         const button = article.querySelector(".expand");
         button.textContent = "Expand";
         button.setAttribute("aria-expanded", "false");
-        article.querySelector(".story-status").textContent = "";
+        article.querySelector(".story-status").textContent =
+          article.dataset.sourceAvailable === "true" ? "" : unavailableMessage;
       });
       status.textContent = selected === "original" ? "Original restored." : "AI translation displayed. Source links are unchanged.";
     } catch (error) {
@@ -86,8 +90,8 @@
         return;
       }
       setBusy(true);
-      message.textContent = "Preparing a longer explanation…";
-      const key = `${article.dataset.story}:${language}`;
+      message.textContent = "Loading saved source text…";
+      const key = article.dataset.story;
       try {
         const result = expansions.get(key) || await request("expand", article.dataset.story, language);
         expansions.set(key, result);

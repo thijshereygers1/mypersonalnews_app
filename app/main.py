@@ -33,8 +33,8 @@ COLUMNS = {
     "feeds": ("id", "name", "url", "kind", "enabled"),
     "settings": ("key", "value"),
     "editions": ("id", "date", "title", "intro", "created_at"),
-    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url", "image_url", "source_description", "front_rank", "frontpage_score"),
-    "exploration_articles": ("id", "edition_id", "topic", "title", "summary", "why_it_matters", "source_url", "feed_name", "feed_url", "image_url", "source_description", "frontpage_score"),
+    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url", "image_url", "source_description", "source_text", "source_text_origin", "front_rank", "frontpage_score"),
+    "exploration_articles": ("id", "edition_id", "topic", "title", "summary", "why_it_matters", "source_url", "feed_name", "feed_url", "image_url", "source_description", "source_text", "source_text_origin", "frontpage_score"),
     "source_articles": ("source_url", "title", "description", "source_name", "feed_url", "source_date", "frontpage_score", "first_seen", "last_seen"),
     "exploration_feedback": ("source_url", "topic", "interested"),
     "locations": ("id", "name", "latitude", "longitude"),
@@ -257,16 +257,21 @@ def archive_section(request: Request, day: str, section: str):
     return edition_page(request, day, section)
 
 
-@app.get("/admin", response_class=HTMLResponse)
-def admin(request: Request):
+def admin_page(request: Request, **context):
     with db.connect() as conn:
         feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
         discovered = conn.execute("""SELECT s.*, EXISTS(SELECT 1 FROM feeds f WHERE f.url = s.url) AS added
                                    FROM source_suggestions s ORDER BY rowid""").fetchall()
         schedules = section_schedule_map(conn)
     return render(request, "admin.html", feeds=feeds, status=services.status,
-                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=discovered,
-                  schedules=schedules, standard_sections=services.available_sections())
+                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")),
+                  schedules=schedules, standard_sections=services.available_sections(),
+                  **{"discovered": discovered, **context})
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin(request: Request):
+    return admin_page(request)
 
 
 @app.get("/admin/jobs", response_class=HTMLResponse)
@@ -290,10 +295,22 @@ async def search_locations(request: Request):
     except (requests.RequestException, ValueError, KeyError, TypeError):
         log.exception("Location lookup failed")
         return redirect("Location lookup is unavailable. Please try again later.", True)
-    with db.connect() as conn:
-        feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
-    return render(request, "admin.html", feeds=feeds, status=services.status, discovered=None,
-                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")), location_matches=matches)
+    return admin_page(request, location_matches=matches)
+
+
+@app.post("/admin/instruments/search", response_class=HTMLResponse)
+async def search_instruments(request: Request):
+    form = await request.form()
+    query = str(form.get("query", "")).strip()
+    if not 2 <= len(query) <= 100:
+        return admin_page(request, instrument_query=query, instrument_error="Enter 2 to 100 characters to search.")
+    try:
+        matches = await run_in_threadpool(finance.search_instruments, query)
+    except (requests.RequestException, ValueError):
+        log.exception("Instrument search failed")
+        return admin_page(request, instrument_query=query,
+                          instrument_error="Instrument search is unavailable. Try again or enter a Stooq ticker manually.")
+    return admin_page(request, instrument_query=query, instrument_matches=matches)
 
 
 @app.post("/admin/instruments")
@@ -602,10 +619,10 @@ def cancel_generation(job_id: int):
         result = conn.execute("""UPDATE generation_jobs SET state = 'cancelled', message = 'Cancelled by admin.', finished_at = datetime('now')
                                  WHERE id = ? AND state IN ('queued', 'retry')""", (job_id,))
         if not result.rowcount:
-            return redirect("Only queued or deferred jobs can be cancelled.", True)
+            return redirect("Only queued or deferred jobs can be cancelled.", True, "/admin/jobs")
         conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job_id,))
     services.dispatch_generation()
-    return redirect("Generation job cancelled.")
+    return redirect("Generation job cancelled.", path="/admin/jobs")
 
 
 @app.post("/admin/sections/{section}/schedule")

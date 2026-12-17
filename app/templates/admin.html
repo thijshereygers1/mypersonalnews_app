@@ -1,11 +1,12 @@
 {% extends "base.html" %}
+{% block scroll_scope %}admin{% endblock %}
 {% block content %}
 <p class="eyebrow">Newsletter workspace</p><h1>Admin portal</h1>
 <div class="actions"><form method="post" action="/admin/generate"><button>Generate all sections</button></form><form method="post" action="/admin/frontpage/generate"><button class="secondary">Rebuild front page</button></form><a class="button secondary" href="/admin/jobs">Job overview</a><a class="button secondary" href="/admin/db">Database browser</a></div>
 <p class="admin-status" role="status">{{ job_counts.get("running", 0) }} running · {{ job_counts.get("queued", 0) }} queued · {{ job_counts.get("retry", 0) }} deferred · {{ job_counts.get("failed", 0) }} failed. <a href="/admin/jobs">View logs and manage jobs</a></p>
 <nav class="admin-nav" aria-label="Admin sections"><a href="#settings">Settings</a><a href="#sections">Sections</a><a href="#sources">Sources</a><a href="#instruments">Stocks and ETFs</a><a href="#locations">Locations</a></nav>
 <section class="panel" id="settings"><h2>Newsletter settings</h2>
-<form method="post" action="/admin/settings" class="form-grid">
+<form method="post" action="/admin/settings#settings" class="form-grid">
 <label>Newsletter title<input name="title" value="{{ config.title }}" required></label>
 <label>Preferred article language<select name="preferred_language">{% for code, name in languages.items() %}<option value="{{ code }}" {% if config.preferred_language == code %}selected{% endif %}>{{ name }}</option>{% endfor %}</select><small>Articles stay in their original language. Preferred-language articles are prioritized; English is the fallback.</small></label>
 <label class="wide">Sections / topics<textarea name="interests" required>{{ config.interests }}</textarea><small>Separate sections with commas. Manage their schedules below.</small></label>
@@ -19,64 +20,82 @@
 <div class="wide"><button>Save settings</button></div>
 </form></section>
 <section class="panel" id="sections"><h2>Section generation</h2><p>Build your newspaper section by section. Schedule daily runs in UTC on the same calendar day. Gemini saves summaries and a 0–100 frontpage score; the separate front-page job uses saved scores without AI. Detailed progress and errors are on the <a href="/admin/jobs">jobs page</a>.</p>
-<form method="post" action="/admin/sections/add" class="actions"><label>New section <input name="section" maxlength="100" required></label><button>Add section</button></form>
+<form method="post" action="/admin/sections/add#sections" class="actions"><label>New section <input name="section" maxlength="100" required></label><button>Add section</button></form>
 <div class="section-grid">
 {% for section in standard_sections %}{% set saved = schedules.get(section, {}) %}
 <div class="section-card"><h3>{{ section }}</h3><p>{{ section_counts.get(section, 0) }} stories in the latest edition</p>
 <label>Daily time (UTC) <input form="all-schedules" type="time" name="schedule_{{ section }}" value="{{ saved.get('schedule', '08:00') }}" required></label>
 <label class="check"><input form="all-schedules" type="checkbox" name="enabled_{{ section }}" {% if saved.get('enabled') %}checked{% endif %}> Enable daily run</label>
-<form method="post" action="/admin/sections/generate"><input type="hidden" name="section" value="{{ section }}"><button class="secondary">Generate {{ section }} now</button></form>
-<details><summary>Manage section</summary><p>Removing a section keeps its saved stories.</p><form method="post" action="/admin/sections/remove"><input type="hidden" name="section" value="{{ section }}"><button class="danger">Remove section</button></form></details>
+<form method="post" action="/admin/sections/generate#sections"><input type="hidden" name="section" value="{{ section }}"><button class="secondary">Generate {{ section }} now</button></form>
+<details data-position-key="section-{{ section }}"><summary>Manage section</summary><p>Removing a section keeps its saved stories.</p><form method="post" action="/admin/sections/remove#sections"><input type="hidden" name="section" value="{{ section }}"><button class="danger">Remove section</button></form></details>
 </div>{% else %}<p>No sections configured. Add a section to get started.</p>{% endfor %}
-</div><form id="all-schedules" method="post" action="/admin/sections/schedules"><button>Save all schedules</button></form>
+</div><form id="all-schedules" method="post" action="/admin/sections/schedules#sections"><button>Save all schedules</button></form>
 </section>
 <section class="panel" id="instruments"><h2>Stocks and ETFs</h2>
-<p>Track up to 20 instruments. Use a Stooq ticker with its exchange suffix, for example <code>AAPL.US</code>. Before saving, we validate that the provider returns real price history. Check the ticker and exchange match your intended company or fund.</p>
-{% for instrument in instruments %}<div class="list-item location-row"><span><strong>{{ instrument.symbol }}</strong> · {{ instrument.name }}</span><form method="post" action="/admin/instruments/{{ instrument.symbol }}/delete"><button class="secondary">Remove</button></form></div>{% else %}<p>No instruments tracked.</p>{% endfor %}
-<form method="post" action="/admin/instruments" class="form-grid">
+<p>Track up to 20 stocks and ETFs. Search by company, fund or ticker, then verify the exchange and Stooq ticker before adding. Price history is checked before saving.</p>
+{% for instrument in instruments %}<div class="list-item location-row"><span><strong>{{ instrument.symbol }}</strong> · {{ instrument.name }}</span><form method="post" action="/admin/instruments/{{ instrument.symbol }}/delete#instruments"><button class="secondary">Remove</button></form></div>{% else %}<p>No instruments tracked.</p>{% endfor %}
+<form method="post" action="/admin/instruments/search#instrument-results" class="search">
+<label>Search stocks and ETFs<input name="query" value="{{ instrument_query|default('') }}" minlength="2" maxlength="100" required placeholder="e.g. Apple, AAPL or Vanguard"></label><button>Search</button></form>
+<div id="instrument-results">
+{% if instrument_error %}<p class="banner error" role="alert">{{ instrument_error }}</p>{% endif %}
+{% if instrument_matches is defined %}
+{% for match in instrument_matches %}
+<div class="list-item"><strong>{{ match.name }}</strong> · {{ match.symbol }} · {{ match.exchange }} · {{ "Stock" if match.type == "EQUITY" else "ETF" }}
+<form method="post" action="/admin/instruments#instruments" class="instrument-result">
+<input type="hidden" name="name" value="{{ match.name }}">
+<label>Stooq ticker<input name="symbol" value="{{ match.suggested }}" maxlength="25" required placeholder="Enter Stooq ticker"></label>
+<button>Add instrument</button></form>
+{% if not match.suggested %}<small>Enter the Stooq ticker for this exchange; it may differ from {{ match.symbol }}.</small>{% endif %}
+</div>
+{% else %}<p role="status">No stocks or ETFs found. Try another name or ticker, or enter a Stooq ticker below.</p>{% endfor %}
+{% endif %}
+</div>
+<small>Search uses Yahoo Finance and sends it your search terms. Results and suggested tickers are not identity-verified; check the exchange and ticker on <a href="https://stooq.com/" target="_blank" rel="noopener noreferrer">Stooq</a>.</small>
+<details data-position-key="manual-instrument"><summary>Enter a Stooq ticker manually</summary>
+<form method="post" action="/admin/instruments#instruments" class="form-grid">
 <label>Ticker<input name="symbol" required maxlength="25" placeholder="AAPL.US"></label>
 <label>Company or fund name<input name="name" required maxlength="100" placeholder="Apple"></label>
-<div><button>Validate and add instrument</button></div></form></section>
+<div><button>Validate and add instrument</button></div></form></details></section>
 <section class="panel" id="locations"><h2>Locations</h2>
 <p>Save up to 10 locations for Local News and weather. Rebuild the front page after changing locations to refresh weather without Gemini. Archived forecasts keep their original locations. Locations are shared across this installation.</p>
-{% for location in locations %}<div class="list-item location-row"><span>{{ location.name }} <small>({{ location.latitude }}, {{ location.longitude }})</small></span><form method="post" action="/admin/locations/{{ location.id }}/delete"><button class="secondary">Remove</button></form></div>{% else %}<p>No locations saved.</p>{% endfor %}
-<form method="post" action="/admin/locations/search" class="search"><label>Find a city or town<input name="query" minlength="2" maxlength="100" required placeholder="e.g. Antwerp"></label><button>Search locations</button></form>
+{% for location in locations %}<div class="list-item location-row"><span>{{ location.name }} <small>({{ location.latitude }}, {{ location.longitude }})</small></span><form method="post" action="/admin/locations/{{ location.id }}/delete#locations"><button class="secondary">Remove</button></form></div>{% else %}<p>No locations saved.</p>{% endfor %}
+<form method="post" action="/admin/locations/search#locations" class="search"><label>Find a city or town<input name="query" minlength="2" maxlength="100" required placeholder="e.g. Antwerp"></label><button>Search locations</button></form>
 {% if location_matches is defined %}
-{% for location in location_matches %}<div class="list-item"><form method="post" action="/admin/locations"><strong>{{ location.name }}</strong>
+{% for location in location_matches %}<div class="list-item"><form method="post" action="/admin/locations#locations"><strong>{{ location.name }}</strong>
 <input type="hidden" name="name" value="{{ location.name }}"><input type="hidden" name="latitude" value="{{ location.latitude }}"><input type="hidden" name="longitude" value="{{ location.longitude }}"><button class="secondary">Add location</button></form></div>
 {% else %}<p role="status">No locations found. Try a nearby city or a different spelling.</p>{% endfor %}
 {% endif %}
 <small>Location search and forecasts are provided by <a href="https://open-meteo.com/">Open-Meteo</a>, with geocoding based on <a href="https://www.geonames.org/">GeoNames</a>. Search terms and saved coordinates are sent to this provider.</small>
 </section>
 {% if discovery_articles %}
-<details class="panel admin-disclosure"><summary>Discovery feedback</summary><p>Review recent discovery stories here. Feedback updates the shared interest profile without showing it on the newspaper.</p>
+<details id="discovery-feedback" class="panel admin-disclosure" data-position-key="discovery-feedback"><summary>Discovery feedback</summary><p>Review recent discovery stories here. Feedback updates the shared interest profile without showing it on the newspaper.</p>
 {% for story in discovery_articles %}<div class="list-item"><h3>{{ story.title }}</h3><p>{{ story.topic }}</p>
 {% if story.interested is none %}
-<form method="post" action="/admin/exploration/{{ story.id }}/feedback" class="actions"><button name="vote" value="interested">Interesting</button><button name="vote" value="not_interested" class="secondary">Not interesting</button></form>
+<form method="post" action="/admin/exploration/{{ story.id }}/feedback#discovery-feedback" class="actions"><button name="vote" value="interested">Interesting</button><button name="vote" value="not_interested" class="secondary">Not interesting</button></form>
 {% elif story.interested %}<p>Feedback: interesting</p>{% else %}<p>Feedback: not interesting</p>{% endif %}
-{% if story.followed %}<p>Topic feed already added</p>{% else %}<form method="post" action="/admin/exploration/{{ story.id }}/follow"><button class="secondary">Follow this topic feed</button></form>{% endif %}
+{% if story.followed %}<p>Topic feed already added</p>{% else %}<form method="post" action="/admin/exploration/{{ story.id }}/follow#discovery-feedback"><button class="secondary">Follow this topic feed</button></form>{% endif %}
 </div>{% endfor %}</details>
 {% endif %}
-<details class="panel admin-disclosure" {% if discovered or discovery_message %}open{% endif %}><summary>Discover sources for your interests</summary><p>Gemini can suggest relevant RSS feeds and webpages based on your topics. Review each suggestion and preview it before relying on it; source suggestions are not added automatically.</p>
-<form method="post" action="/admin/discover"><button>Ask Gemini for source ideas</button></form>
+<details id="discover-sources" class="panel admin-disclosure" data-position-key="discover-sources" {% if discovered or discovery_message %}open{% endif %}><summary>Discover sources for your interests</summary><p>Gemini can suggest relevant RSS feeds and webpages based on your topics. Review each suggestion and preview it before relying on it; source suggestions are not added automatically.</p>
+<form method="post" action="/admin/discover#discover-sources"><button>Ask Gemini for source ideas</button></form>
 {% if discovery_message %}<p class="banner error" role="alert">{{ discovery_message }}</p>{% endif %}
 {% if discovered %}<div class="suggestions"><h3>Suggested sources</h3>
 {% for source in discovered %}<div class="list-item"><strong>{{ source.name }}</strong> · {{ "RSS / Atom feed" if source.kind == "feed" else "Webpage" }}<p>{{ source.reason }}</p><small>{{ source.url }}</small>
-{% if source.added %}<p>Already added</p>{% else %}<form method="post" action="/admin/feeds" class="suggestion-add"><input type="hidden" name="name" value="{{ source.name }}"><input type="hidden" name="url" value="{{ source.url }}"><input type="hidden" name="kind" value="{{ source.kind }}"><input type="hidden" name="enabled" value="on"><button>Add source</button></form>{% endif %}
+{% if source.added %}<p>Already added</p>{% else %}<form method="post" action="/admin/feeds#discover-sources" class="suggestion-add"><input type="hidden" name="name" value="{{ source.name }}"><input type="hidden" name="url" value="{{ source.url }}"><input type="hidden" name="kind" value="{{ source.kind }}"><input type="hidden" name="enabled" value="on"><button>Add source</button></form>{% endif %}
 <form method="post" action="/admin/sources/preview" class="suggestion-add"><input type="hidden" name="name" value="{{ source.name }}"><input type="hidden" name="url" value="{{ source.url }}"><input type="hidden" name="kind" value="{{ source.kind }}"><button class="secondary">Preview source</button></form>
 </div>{% endfor %}</div>{% endif %}</details>
 <section id="sources"><h2>Feeds and webpages</h2><p>All fetched items are retained in the <a href="/admin/db?table=source_articles">article library</a>, including items not selected by Gemini. Preview tests the saved URL.</p>
 {% for feed in feeds %}
-<details class="panel"><summary>{{ feed.name }} · {{ "Enabled" if feed.enabled else "Disabled" }} · {{ "RSS / Atom" if feed.kind == "feed" else "Webpage" }}</summary><form method="post" action="/admin/feeds" class="form-grid">
+<details class="panel" data-position-key="feed-{{ feed.id }}"><summary>{{ feed.name }} · {{ "Enabled" if feed.enabled else "Disabled" }} · {{ "RSS / Atom" if feed.kind == "feed" else "Webpage" }}</summary><form method="post" action="/admin/feeds#sources" class="form-grid">
 <input type="hidden" name="id" value="{{ feed.id }}">
 <label>Name<input name="name" value="{{ feed.name }}" required></label>
 <label>{{ "Feed URL" if feed.kind == "feed" else "Webpage URL" }}<input type="url" name="url" value="{{ feed.url }}" required></label>
 <label>Source type<select name="kind"><option value="feed" {% if feed.kind == "feed" %}selected{% endif %}>RSS / Atom feed</option><option value="webpage" {% if feed.kind == "webpage" %}selected{% endif %}>Webpage</option></select></label>
 <label class="check"><input type="checkbox" name="enabled" {% if feed.enabled %}checked{% endif %}> Enabled</label>
 <div class="actions"><button>Save feed</button><a href="/admin/feeds/{{ feed.id }}/preview">Test / preview</a></div>
-</form><form method="post" action="/admin/feeds/{{ feed.id }}/delete" onsubmit="return confirm('Delete this feed?')"><button class="danger">Delete feed</button></form></details>
+</form><form method="post" action="/admin/feeds/{{ feed.id }}/delete#sources" onsubmit="return confirm('Delete this feed?')"><button class="danger">Delete feed</button></form></details>
 {% else %}<p>No feeds added yet.</p>{% endfor %}
-<div class="panel"><h3>Add a source</h3><form method="post" action="/admin/feeds" class="form-grid">
+<div class="panel"><h3>Add a source</h3><form method="post" action="/admin/feeds#sources" class="form-grid">
 <label>Name<input name="name" required></label><label>URL<input type="url" name="url" required placeholder="https://example.com/feed.xml"></label>
 <label>Source type<select name="kind"><option value="feed">RSS / Atom feed</option><option value="webpage">Webpage</option></select></label>
 <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label><div><button>Add source</button></div>

@@ -307,6 +307,16 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT schedule FROM section_schedules WHERE section = 'Science & Tech'").fetchone()[0], "10:00")
 
+    def test_all_section_schedules_save_at_once(self):
+        sections = services.available_sections()
+        data = {f"schedule_{name}": "11:30" for name in sections}
+        data[f"enabled_{sections[0]}"] = "on"
+        self.post("/admin/sections/schedules", data)
+        with db.connect() as conn:
+            rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT section, schedule, enabled FROM section_schedules")}
+        self.assertEqual(set(rows), set(sections))
+        self.assertEqual(rows[sections[0]], ("11:30", 1))
+
     def test_fifo_deferred_jobs_block_later_jobs_until_cancelled(self):
         now = datetime.now(timezone.utc)
         with db.connect() as conn:

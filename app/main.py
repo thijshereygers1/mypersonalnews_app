@@ -550,6 +550,24 @@ async def save_section_schedule(request: Request, section: str):
     return redirect(f"{section} schedule saved.")
 
 
+@app.post("/admin/sections/schedules")
+async def save_all_section_schedules(request: Request):
+    form = await request.form()
+    rows = []
+    for section in services.available_sections():
+        try:
+            hour, minute = map(int, str(form.get(f"schedule_{section}", "")).split(":"))
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise ValueError()
+        except ValueError:
+            return redirect(f"Enter a valid UTC time for {section}.", True)
+        rows.append((section, f"{hour:02d}:{minute:02d}", int(bool(form.get(f"enabled_{section}")))))
+    with db.connect() as conn:
+        conn.executemany("INSERT OR REPLACE INTO section_schedules VALUES (?, ?, ?)", rows)
+    schedule_job()
+    return redirect("All section schedules saved.")
+
+
 @app.post("/admin/sections/schedule")
 async def save_section_schedule_form(request: Request):
     form = await request.form()

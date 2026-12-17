@@ -325,6 +325,14 @@ class NewsletterTests(unittest.TestCase):
             jobs = conn.execute("SELECT section, scheduled FROM generation_jobs ORDER BY id").fetchall()
             self.assertEqual([tuple(row) for row in jobs],
                              [("Science", 1), ("Sports", 1), (services.FRONT_PAGE_JOB, 1)])
+            conn.execute("UPDATE settings SET value = 'Science, Sports, Art' WHERE key = 'interests'")
+            conn.execute("INSERT INTO section_schedules VALUES ('Art', '03:00', 1)")
+        with patch("app.services.dispatch_generation"):
+            services.start_scheduled_section("Art")
+        with db.connect() as conn:
+            self.assertEqual([row["section"] for row in conn.execute(
+                "SELECT section FROM generation_jobs ORDER BY id")],
+                ["Science", "Sports", services.FRONT_PAGE_JOB, "Art", services.FRONT_PAGE_JOB])
         from app.main import scheduler, schedule_job
         schedule_job()
         self.assertIsNone(scheduler.get_job("daily"))
@@ -357,6 +365,21 @@ class NewsletterTests(unittest.TestCase):
             self.assertEqual([row["section"] for row in conn.execute(
                 "SELECT section FROM generation_jobs ORDER BY id")], ["Science", "Sports", services.FRONT_PAGE_JOB])
 
+    def test_schedule_survives_topic_capitalization_change(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE settings SET value = 'science' WHERE key = 'interests'")
+            conn.execute("DELETE FROM section_schedules")
+            conn.execute("INSERT INTO section_schedules VALUES ('Science', '03:15', 1)")
+        from app.main import scheduler, schedule_job
+        schedule_job()
+        self.assertIsNotNone(scheduler.get_job("section:science"))
+        self.assertIn('value="03:15"', self.client.get("/admin", auth=self.auth).text)
+        with patch("app.services.dispatch_generation"):
+            services.start_scheduled_section("science")
+        with db.connect() as conn:
+            self.assertEqual([row["section"] for row in conn.execute(
+                "SELECT section FROM generation_jobs ORDER BY id")], ["science", services.FRONT_PAGE_JOB])
+
     def test_front_page_ranks_saved_sections_without_replacing_stories(self):
         edition_id = self.insert_reader_edition()
         with db.connect() as conn:
@@ -380,6 +403,39 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT intro FROM editions WHERE id = ?", (edition_id,)).fetchone()[0],
                              "Today's news")
+
+    def test_scheduled_edition_builds_sections_then_front_page(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE settings SET value = 'Science, Sports' WHERE key = 'interests'")
+            conn.execute("DELETE FROM section_schedules")
+            conn.executemany("INSERT INTO section_schedules VALUES (?, '02:00', 1)", [("Science",), ("Sports",)])
+        with patch("app.services.dispatch_generation"):
+            services.start_scheduled_section("Science")
+            services.start_scheduled_section("Sports")
+        with db.connect() as conn:
+            jobs = [dict(row) for row in conn.execute("SELECT * FROM generation_jobs ORDER BY id")]
+
+        def selected(_client, _config, section, _candidates):
+            story = services.Story(source_index=0, category=section, title=section + " story",
+                                   summary="Summary", why_it_matters="Impact")
+            return [(story, {"url": "https://example.com/" + section, "source": "News"})]
+
+        with patch("app.services.fill_section", side_effect=selected):
+            for job in jobs[:2]:
+                self.run_job(job)
+        with db.connect() as conn:
+            ids = [row["id"] for row in conn.execute("SELECT id FROM articles ORDER BY id")]
+            self.assertEqual(len(ids), 2)
+        response = SimpleNamespace(text=json.dumps({"intro": "Together", "front_page": ids[::-1]}))
+        with patch("app.services.generate_content", return_value=response):
+            self.run_job(jobs[2])
+        page = self.client.get("/").text
+        self.assertIn("Together", page)
+        self.assertIn("Science story", page)
+        self.assertIn("Sports story", page)
+        with db.connect() as conn:
+            self.assertEqual([row["state"] for row in conn.execute(
+                "SELECT state FROM generation_jobs ORDER BY id")], ["done", "done", "done"])
 
     def test_fifo_deferred_jobs_block_later_jobs_until_cancelled(self):
         now = datetime.now(timezone.utc)

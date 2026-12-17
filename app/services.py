@@ -925,17 +925,21 @@ def start_scheduled_section(section):
     day = now.date().isoformat()
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        enabled = {canonical_section(row["section"]) for row in conn.execute("SELECT section FROM section_schedules WHERE enabled = 1")}
-        expected = set(sections) & enabled
+        saved = {canonical_section(row["section"]).casefold(): row["enabled"]
+                 for row in conn.execute("SELECT section, enabled FROM section_schedules")}
+        enabled = {name for name, enabled in saved.items() if enabled}
+        expected = {name for name in sections if name.casefold() in enabled}
         if section not in expected:
             return
-        existing = {row["section"] for row in conn.execute(
-            "SELECT section FROM generation_jobs WHERE edition_date = ? AND scheduled = 1", (day,))}
+        existing = {row["section"]: row["last_id"] for row in conn.execute(
+            """SELECT section, MAX(id) AS last_id FROM generation_jobs
+               WHERE edition_date = ? AND scheduled = 1 GROUP BY section""", (day,))}
         if section not in existing:
-            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, scheduled)
-                            VALUES (?, ?, 'queued', ?, 1)""", (section, day, now.isoformat()))
-            existing.add(section)
-        if expected <= existing and FRONT_PAGE_JOB not in existing:
+            existing[section] = conn.execute(
+                """INSERT INTO generation_jobs (section, edition_date, state, next_at, scheduled)
+                   VALUES (?, ?, 'queued', ?, 1)""", (section, day, now.isoformat())).lastrowid
+        if (expected <= existing.keys()
+                and max(existing[name] for name in expected) > existing.get(FRONT_PAGE_JOB, 0)):
             conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, scheduled)
                             VALUES (?, ?, 'queued', ?, 1)""", (FRONT_PAGE_JOB, day, now.isoformat()))
     dispatch_generation()
@@ -954,7 +958,8 @@ def dispatch_generation():
                 lock.release()
                 return False
             conn.execute("UPDATE generation_jobs SET state = 'running' WHERE id = ?", (job["id"],))
-        status.update(running=True, message=f"Generating {job['section'] or 'the full edition'}…")
+        label = "the front page" if job["section"] == FRONT_PAGE_JOB else job["section"] or "the full edition"
+        status.update(running=True, message=f"Generating {label}…")
         threading.Thread(target=run_generation, args=(dict(job),), daemon=True).start()
         return True
     except Exception:

@@ -61,14 +61,20 @@ def newspaper_sections(articles):
     return sections
 
 
+def section_schedule_map(conn):
+    saved = {services.canonical_section(row["section"]).casefold(): dict(row)
+             for row in conn.execute("SELECT * FROM section_schedules")}
+    return {section: saved[section.casefold()] for section in services.available_sections()
+            if section.casefold() in saved}
+
+
 def schedule_job():
     for job in scheduler.get_jobs():
         if job.id == "daily" or job.id.startswith("section:"):
             scheduler.remove_job(job.id)
     scheduler.add_job(services.dispatch_generation, "interval", seconds=10, id="dispatch", replace_existing=True)
     with db.connect() as conn:
-        schedules = {services.canonical_section(row["section"]): dict(row)
-                     for row in conn.execute("SELECT * FROM section_schedules")}
+        schedules = section_schedule_map(conn)
     for section in services.available_sections():
         job_id = "section:" + section
         saved = schedules.get(section)
@@ -130,8 +136,7 @@ def render(request, name, **context):
         ).fetchall() if name == "admin.html" else []
         jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
                                OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall() if name == "admin.html" else []
-        schedules = {services.canonical_section(row["section"]): dict(row)
-                     for row in conn.execute("SELECT * FROM section_schedules")} if name == "admin.html" else {}
+        schedules = section_schedule_map(conn) if name == "admin.html" else {}
     return templates.TemplateResponse(request=request, name=name, context={
         "config": db.settings(), "locations": locations, "instruments": instruments,
         "languages": reader.LANGUAGES, "discovery_articles": discovery_articles,
@@ -255,7 +260,7 @@ def admin(request: Request):
                                    FROM source_suggestions s ORDER BY rowid""").fetchall()
         jobs = conn.execute("""SELECT * FROM generation_jobs WHERE state IN ('queued', 'running', 'retry')
                                OR id IN (SELECT id FROM generation_jobs ORDER BY id DESC LIMIT 20) ORDER BY id DESC""").fetchall()
-        schedules = {services.canonical_section(row["section"]): dict(row) for row in conn.execute("SELECT * FROM section_schedules")}
+        schedules = section_schedule_map(conn)
     return render(request, "admin.html", feeds=feeds, status=services.status,
                   key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=discovered,
                   jobs=jobs, schedules=schedules, standard_sections=services.available_sections())
@@ -543,7 +548,7 @@ async def save_section_schedule(request: Request, section: str):
         return redirect("Enter a valid UTC time.", True)
     with db.connect() as conn:
         for row in conn.execute("SELECT section FROM section_schedules").fetchall():
-            if services.canonical_section(row["section"]) == section and row["section"] != section:
+            if services.canonical_section(row["section"]).casefold() == section.casefold() and row["section"] != section:
                 conn.execute("DELETE FROM section_schedules WHERE section = ?", (row["section"],))
         conn.execute("INSERT OR REPLACE INTO section_schedules VALUES (?, ?, ?)",
                      (section, f"{hour:02d}:{minute:02d}", int(bool(form.get("enabled")))))

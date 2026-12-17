@@ -351,12 +351,7 @@ def recommend_sources():
 
 
 STANDARD_SECTIONS = ("Local News", "Sports", "Politics", "Finance")
-SECTION_ALIASES = {
-    "local": "Local News", "local news": "Local News",
-    "sport": "Sports", "sports": "Sports",
-    "politics": "Politics", "political": "Politics",
-    "finance": "Finance", "financial": "Finance", "business": "Finance",
-}
+canonical_section = db.canonical_section
 SECTION_QUERIES = {"Sports": "sports", "Politics": "politics", "Finance": "finance economy"}
 STORIES_PER_SECTION = 5
 
@@ -372,11 +367,6 @@ def available_sections():
             sections.append(name)
             seen.add(name.casefold())
     return sections
-
-
-def canonical_section(category):
-    category = category.strip() or "Other News"
-    return SECTION_ALIASES.get(category.casefold(), category)
 
 
 def news_search_url(query, language):

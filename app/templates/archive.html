@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="eyebrow">Explore the past</p><h1>Archive</h1>
+<form class="search" method="get"><label for="q">Search editions by date, topic or keyword</label><div><input id="q" name="q" value="{{ q }}"><button>Search</button></div></form>
+{% for edition in editions %}
+<article class="list-item"><a href="/archive/{{ edition.date }}"><strong>{{ edition.date }}</strong> · {{ edition.title }}</a><p>{{ edition.intro }}</p></article>
+{% else %}<p>No editions found.</p>{% endfor %}
+{% endblock %}

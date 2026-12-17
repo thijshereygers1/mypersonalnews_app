@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="eyebrow">Make it yours</p><h1>Admin portal</h1>
+<div class="actions"><a class="button secondary" href="/admin/db">Database browser</a><form method="post" action="/admin/generate"><button {% if status.running %}disabled{% endif %}>{% if status.running %}Generating…{% else %}Generate now{% endif %}</button></form></div>
+{% if status.message %}<div class="banner" role="status">{{ status.message }}</div>{% endif %}
+{% if status.running %}<meta http-equiv="refresh" content="5">{% endif %}
+<section class="panel"><h2>Newsletter settings</h2><p>The schedule runs daily in UTC. Environment API keys take precedence over stored keys.</p>
+<form method="post" action="/admin/settings" class="form-grid">
+<label>Newsletter title<input name="title" value="{{ config.title }}" required></label>
+<label>Gemini model<input name="model" value="{{ config.model }}" required></label>
+<label class="wide">Topics and interests<textarea name="interests" required>{{ config.interests }}</textarea></label>
+<label class="wide">Tone<input name="tone" value="{{ config.tone }}" required></label>
+<label>Articles per feed<input type="number" name="articles_per_feed" min="1" max="50" value="{{ config.articles_per_feed }}" required></label>
+<label>Daily time (UTC)<input type="time" name="schedule" value="{{ config.schedule }}" required></label>
+<label class="wide">Gemini API key <small>{% if key_from_env %}Configured via environment{% elif config.gemini_api_key %}A key is stored; leave blank to keep it{% else %}Not configured{% endif %}</small><input type="password" name="gemini_api_key" autocomplete="new-password" placeholder="Leave blank to keep current key"></label>
+<label class="check"><input type="checkbox" name="clear_key"> Clear stored API key</label>
+<div class="wide"><button>Save settings</button></div>
+</form></section>
+<section><h2>Feeds</h2><p>Add RSS or Atom URLs. Preview tests the saved URL.</p>
+{% for feed in feeds %}
+<div class="panel"><form method="post" action="/admin/feeds" class="form-grid">
+<input type="hidden" name="id" value="{{ feed.id }}">
+<label>Name<input name="name" value="{{ feed.name }}" required></label>
+<label>Feed URL<input type="url" name="url" value="{{ feed.url }}" required></label>
+<label class="check"><input type="checkbox" name="enabled" {% if feed.enabled %}checked{% endif %}> Enabled</label>
+<div class="actions"><button>Save feed</button><a href="/admin/feeds/{{ feed.id }}/preview">Test / preview</a></div>
+</form><form method="post" action="/admin/feeds/{{ feed.id }}/delete" onsubmit="return confirm('Delete this feed?')"><button class="danger">Delete feed</button></form></div>
+{% else %}<p>No feeds added yet.</p>{% endfor %}
+<div class="panel"><h3>Add a feed</h3><form method="post" action="/admin/feeds" class="form-grid">
+<label>Name<input name="name" required></label><label>Feed URL<input type="url" name="url" required placeholder="https://example.com/feed.xml"></label>
+<label class="check"><input type="checkbox" name="enabled" checked> Enabled</label><div><button>Add feed</button></div>
+</form></div></section>
+{% endblock %}

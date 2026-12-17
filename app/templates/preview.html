@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="/admin">← Admin</a></p><h1>Preview: {{ feed.name }}</h1>
+{% for item in items %}<article class="list-item"><a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a></article>{% else %}<p>No linked entries found.</p>{% endfor %}
+{% endblock %}

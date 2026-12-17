@@ -5,7 +5,7 @@
 {% if status.message %}<div class="banner" role="status">{{ status.message }}</div>{% endif %}
 {% if status.running %}<meta http-equiv="refresh" content="5">{% endif %}
 {% if standard_sections is defined %}
-<section class="panel"><h2>Section generation</h2><p>Generate one section without replacing the others, or schedule it daily in UTC. Jobs run in order, one at a time; deferred jobs retain completed work and hold later jobs until retried or cancelled.</p>
+<section class="panel"><h2>Section generation</h2><p>Sections come from the topics below. Schedule each section in UTC on the same calendar day; once all enabled sections are queued, the front page is built from their results. Jobs run one at a time; deferred jobs hold later jobs until retried or cancelled.</p>
 {% for section in standard_sections %}{% set saved = schedules.get(section, {}) %}
 <div class="list-item"><h3>{{ section }}</h3>
 <form method="post" action="/admin/sections/generate"><input type="hidden" name="section" value="{{ section }}"><button class="secondary">Generate {{ section }} now</button></form>
@@ -13,17 +13,16 @@
 <label>Daily time (UTC) <input type="time" name="schedule" value="{{ saved.get('schedule', '08:00') }}" required></label>
 <label class="check"><input type="checkbox" name="enabled" {% if saved.get('enabled') %}checked{% endif %}> Enable daily run</label><button>Save schedule</button>
 </form></div>{% endfor %}
-{% if jobs %}<h3>Recent generation jobs</h3>{% for job in jobs %}<div><p><strong>{{ job.section or "Full edition" }}</strong> · {{ job.edition_date }} · {{ job.state }}{% if job.state == "retry" %} · retry after {{ job.next_at }}{% endif %}{% if job.message %} · {{ job.message }}{% endif %}</p>{% if job.state in ("retry", "queued") %}<form method="post" action="/admin/jobs/{{ job.id }}/cancel"><button class="secondary">Cancel job</button></form>{% endif %}</div>{% endfor %}{% endif %}
+{% if jobs %}<h3>Recent generation jobs</h3>{% for job in jobs %}<div><p><strong>{{ "Front page" if job.section == "__front_page__" else (job.section or "Full edition") }}</strong> · {{ job.edition_date }} · {{ job.state }}{% if job.state == "retry" %} · retry after {{ job.next_at }}{% endif %}{% if job.message %} · {{ job.message }}{% endif %}</p>{% if job.state in ("retry", "queued") %}<form method="post" action="/admin/jobs/{{ job.id }}/cancel"><button class="secondary">Cancel job</button></form>{% endif %}</div>{% endfor %}{% endif %}
 </section>{% endif %}
-<section class="panel"><h2>Newsletter settings</h2><p>The schedule runs daily in UTC. Environment API keys take precedence over stored keys.</p>
+<section class="panel"><h2>Newsletter settings</h2><p>Environment API keys take precedence over stored keys.</p>
 <form method="post" action="/admin/settings" class="form-grid">
 <label>Newsletter title<input name="title" value="{{ config.title }}" required></label>
 <label>Gemini model<input name="model" value="{{ config.model }}" required></label>
 <label>Preferred article language<select name="preferred_language">{% for code, name in languages.items() %}<option value="{{ code }}" {% if config.preferred_language == code %}selected{% endif %}>{{ name }}</option>{% endfor %}</select><small>Articles stay in their original language. Preferred-language articles are prioritized; English is the fallback.</small></label>
-<label class="wide">Topics and interests<textarea name="interests" required>{{ config.interests }}</textarea></label>
+<label class="wide">Sections / topics<textarea name="interests" required>{{ config.interests }}</textarea><small>Separate sections with commas. Save to configure their schedules above.</small></label>
 <label class="wide">Tone<input name="tone" value="{{ config.tone }}" required></label>
 <label>Articles per feed<input type="number" name="articles_per_feed" min="1" max="50" value="{{ config.articles_per_feed }}" required></label>
-<label>Daily time (UTC)<input type="time" name="schedule" value="{{ config.schedule }}" required></label>
 <label class="check wide"><input type="checkbox" name="exploration_enabled" {% if config.exploration_enabled == "1" %}checked{% endif %}> Include discovery articles outside my interests</label>
 <label class="wide">Gemini API key <small>{% if key_from_env %}Configured via environment{% elif config.gemini_api_key %}A key is stored; leave blank to keep it{% else %}Not configured{% endif %}</small><input type="password" name="gemini_api_key" autocomplete="new-password" placeholder="Leave blank to keep current key"></label>
 <label class="check"><input type="checkbox" name="clear_key"> Clear stored API key</label>

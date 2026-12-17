@@ -8,7 +8,7 @@ from pathlib import Path
 DB_PATH = Path(os.environ.get("DATABASE_PATH", "/data/newsletter.db"))
 DEFAULTS = {
     "title": "Daily Newsletter",
-    "interests": "Technology, science and world news",
+    "interests": "Local News, Sports, Politics, Finance, Technology, science and world news",
     "tone": "Clear and concise",
     "model": "gemini-2.5-flash",
     "articles_per_feed": "10",
@@ -38,6 +38,7 @@ def connect():
 
 def initialize():
     with connect() as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS feeds (
@@ -130,11 +131,25 @@ def initialize():
             conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
         if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN language TEXT NOT NULL DEFAULT ''")
+        if "scheduled" not in {row["name"] for row in conn.execute("PRAGMA table_info(generation_jobs)")}:
+            conn.execute("ALTER TABLE generation_jobs ADD COLUMN scheduled INTEGER NOT NULL DEFAULT 0")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
+        if version < 9:
+            interests = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()[0]
+            topics = [part.strip() for part in interests.split(",") if part.strip()]
+            names = {name.casefold() for name in topics}
+            for row in conn.execute("SELECT section FROM section_schedules"):
+                if row["section"].casefold() not in names:
+                    topics.append(row["section"])
+                    names.add(row["section"].casefold())
+            conn.execute("UPDATE settings SET value = ? WHERE key = 'interests'", (", ".join(topics),))
+            schedule = conn.execute("SELECT value FROM settings WHERE key = 'schedule'").fetchone()[0]
+            conn.executemany("INSERT OR IGNORE INTO section_schedules VALUES (?, ?, 1)",
+                             [(topic, schedule) for topic in topics])
         conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, attempts, message)
                         SELECT '', edition_date, 'retry', next_at, attempts, message FROM generation_retry""")
         conn.execute("DELETE FROM generation_retry")
-        conn.execute("PRAGMA user_version = 8")
+        conn.execute("PRAGMA user_version = 9")
 
 
 def settings():

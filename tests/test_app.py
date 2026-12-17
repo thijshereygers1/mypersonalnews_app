@@ -80,7 +80,7 @@ class NewsletterTests(unittest.TestCase):
                 row = conn.execute("SELECT name, kind FROM feeds").fetchone()
                 self.assertEqual((row["name"], row["kind"]), ("Existing", "feed"))
                 self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Old story")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
                 self.assertEqual(conn.execute("SELECT image_url, source_description FROM articles").fetchone()[:], ("", ""))
                 self.assertIsNone(conn.execute("SELECT front_rank FROM articles").fetchone()[0])
         finally:
@@ -100,7 +100,7 @@ class NewsletterTests(unittest.TestCase):
         settings = {"title": "Brief", "model": "gemini", "interests": "science", "tone": "short", "articles_per_feed": "5", "schedule": "14:30"}
         result = self.post("/admin/settings", {**settings, "exploration_enabled": "on"})
         self.assertEqual(result.status_code, 303)
-        self.assertEqual(db.settings()["schedule"], "14:30")
+        self.assertEqual(services.available_sections(), ["science"])
         self.assertEqual(db.settings()["exploration_enabled"], "1")
         self.post("/admin/settings", settings)
         self.assertEqual(db.settings()["exploration_enabled"], "0")
@@ -303,9 +303,83 @@ class NewsletterTests(unittest.TestCase):
         edition_id = self.insert_reader_edition()
         with db.connect() as conn:
             conn.execute("UPDATE articles SET category = 'Science & Tech' WHERE edition_id = ?", (edition_id,))
+            conn.execute("UPDATE settings SET value = value || ', Science & Tech' WHERE key = 'interests'")
         self.post("/admin/sections/schedule", {"section": "Science & Tech", "schedule": "10:00", "enabled": "on"})
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT schedule FROM section_schedules WHERE section = 'Science & Tech'").fetchone()[0], "10:00")
+
+    def test_scheduled_sections_queue_front_page_once_after_all_sections(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE settings SET value = 'Science, Sports' WHERE key = 'interests'")
+            conn.execute("DELETE FROM section_schedules")
+            conn.executemany("INSERT INTO section_schedules VALUES (?, ?, 1)",
+                             [("Science", "01:00"), ("Sports", "02:00")])
+        with patch("app.services.dispatch_generation"):
+            services.start_scheduled_section("Science")
+            with db.connect() as conn:
+                self.assertEqual([row["section"] for row in conn.execute(
+                    "SELECT section FROM generation_jobs ORDER BY id")], ["Science"])
+            services.start_scheduled_section("Sports")
+            services.start_scheduled_section("Sports")
+        with db.connect() as conn:
+            jobs = conn.execute("SELECT section, scheduled FROM generation_jobs ORDER BY id").fetchall()
+            self.assertEqual([tuple(row) for row in jobs],
+                             [("Science", 1), ("Sports", 1), (services.FRONT_PAGE_JOB, 1)])
+        from app.main import scheduler, schedule_job
+        schedule_job()
+        self.assertIsNone(scheduler.get_job("daily"))
+        self.assertIsNone(scheduler.get_job("section:Politics"))
+        self.assertIsNotNone(scheduler.get_job("section:Science"))
+
+    def test_existing_interests_and_schedules_migrate_once(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE settings SET value = 'Science' WHERE key = 'interests'")
+            conn.execute("UPDATE settings SET value = '06:15' WHERE key = 'schedule'")
+            conn.execute("DELETE FROM section_schedules")
+            conn.execute("INSERT INTO section_schedules VALUES ('Sports', '02:30', 0)")
+            conn.execute("PRAGMA user_version = 8")
+        db.initialize()
+        self.assertEqual(services.available_sections(), ["Science", "Sports"])
+        with db.connect() as conn:
+            rows = {row["section"]: (row["schedule"], row["enabled"])
+                    for row in conn.execute("SELECT * FROM section_schedules")}
+            self.assertEqual(rows, {"Science": ("06:15", 1), "Sports": ("02:30", 0)})
+            conn.execute("UPDATE settings SET value = 'Science' WHERE key = 'interests'")
+        db.initialize()
+        self.assertEqual(services.available_sections(), ["Science"])
+
+    def test_manual_edition_queues_each_topic_then_front_page(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE settings SET value = 'Science, Sports' WHERE key = 'interests'")
+        with patch("app.services.dispatch_generation"):
+            self.post("/admin/generate", {})
+        with db.connect() as conn:
+            self.assertEqual([row["section"] for row in conn.execute(
+                "SELECT section FROM generation_jobs ORDER BY id")], ["Science", "Sports", services.FRONT_PAGE_JOB])
+
+    def test_front_page_ranks_saved_sections_without_replacing_stories(self):
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO articles
+                            (edition_id, category, title, summary, why_it_matters, source_name, source_url)
+                            VALUES (?, 'Sports', 'Match', 'Summary', 'Impact', 'News', 'https://example.com/b')""",
+                         (edition_id,))
+            ids = [row["id"] for row in conn.execute("SELECT id FROM articles ORDER BY id")]
+        response = SimpleNamespace(text=json.dumps({"intro": "Today's news", "front_page": ids[::-1]}))
+        with patch("app.services.generate_content", return_value=response):
+            services.generate_front_page("2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT intro FROM editions WHERE id = ?", (edition_id,)).fetchone()[0],
+                             "Today's news")
+            self.assertEqual([row["id"] for row in conn.execute(
+                "SELECT id FROM articles WHERE edition_id = ? ORDER BY front_rank", (edition_id,))], ids[::-1])
+        response.text = json.dumps({"intro": "Invalid", "front_page": [ids[0], ids[0]]})
+        with patch("app.services.generate_content", return_value=response):
+            with self.assertRaises(services.GenerationError):
+                services.generate_front_page("2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT intro FROM editions WHERE id = ?", (edition_id,)).fetchone()[0],
+                             "Today's news")
 
     def test_fifo_deferred_jobs_block_later_jobs_until_cancelled(self):
         now = datetime.now(timezone.utc)

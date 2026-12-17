@@ -10,10 +10,11 @@
 {% for section in standard_sections %}{% set saved = schedules.get(section, {}) %}
 <div class="list-item"><h3>{{ section }}</h3>
 <form method="post" action="/admin/sections/generate"><input type="hidden" name="section" value="{{ section }}"><button class="secondary">Generate {{ section }} now</button></form>
-<form method="post" action="/admin/sections/schedule" class="actions"><input type="hidden" name="section" value="{{ section }}">
-<label>Daily time (UTC) <input type="time" name="schedule" value="{{ saved.get('schedule', '08:00') }}" required></label>
-<label class="check"><input type="checkbox" name="enabled" {% if saved.get('enabled') %}checked{% endif %}> Enable daily run</label><button>Save schedule</button>
-</form><form method="post" action="/admin/sections/remove"><input type="hidden" name="section" value="{{ section }}"><button class="danger">Remove section</button></form></div>{% endfor %}
+<div class="actions">
+<label>Daily time (UTC) <input form="all-schedules" type="time" name="schedule_{{ section }}" value="{{ saved.get('schedule', '08:00') }}" required></label>
+<label class="check"><input form="all-schedules" type="checkbox" name="enabled_{{ section }}" {% if saved.get('enabled') %}checked{% endif %}> Enable daily run</label>
+</div><form method="post" action="/admin/sections/remove"><input type="hidden" name="section" value="{{ section }}"><button class="danger">Remove section</button></form></div>{% endfor %}
+<form id="all-schedules" method="post" action="/admin/sections/schedules"><button>Save all schedules</button></form>
 {% if jobs %}<h3>Recent generation jobs</h3>{% for job in jobs %}<div><p><strong>{{ "Front page" if job.section == "__front_page__" else (job.section or "Full edition") }}</strong> · {{ job.edition_date }} · {{ job.state }}{% if job.state == "retry" %} · retry after {{ job.next_at }}{% endif %}{% if job.message %} · {{ job.message }}{% endif %}</p>{% if job.state in ("retry", "queued") %}<form method="post" action="/admin/jobs/{{ job.id }}/cancel"><button class="secondary">Cancel job</button></form>{% endif %}</div>{% endfor %}{% endif %}
 </section>{% endif %}
 <section class="panel"><h2>Newsletter settings</h2><p>Environment API keys take precedence over stored keys.</p>

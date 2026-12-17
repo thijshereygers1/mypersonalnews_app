@@ -396,6 +396,12 @@ class NewsletterTests(unittest.TestCase):
                              "Today's news")
             self.assertEqual([row["id"] for row in conn.execute(
                 "SELECT id FROM articles WHERE edition_id = ? ORDER BY front_rank", (edition_id,))], ids[::-1])
+            conn.execute("UPDATE articles SET language = 'nl' WHERE id = ?", (ids[0],))
+        with patch("app.services.generate_content", return_value=response):
+            services.generate_front_page("2026-01-01")
+        with db.connect() as conn:
+            self.assertEqual([row["id"] for row in conn.execute(
+                "SELECT id FROM articles WHERE edition_id = ? ORDER BY front_rank", (edition_id,))], ids)
         response.text = json.dumps({"intro": "Invalid", "front_page": [ids[0], ids[0]]})
         with patch("app.services.generate_content", return_value=response):
             with self.assertRaises(services.GenerationError):

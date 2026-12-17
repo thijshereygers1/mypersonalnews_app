@@ -815,6 +815,9 @@ def generate_front_page(target_date):
     if (len(front.front_page) != min(3, len(articles)) or len(set(front.front_page)) != len(front.front_page)
             or not set(front.front_page) <= ids):
         raise GenerationError("Invalid front-page ranking; existing section stories were kept.")
+    preferred = language_order(config)[0]
+    languages = {article["id"]: article["language"].casefold() for article in articles}
+    front.front_page.sort(key=lambda article_id: languages[article_id] != preferred)
     exploration = []
     if config["exploration_enabled"] == "1":
         try:

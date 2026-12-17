@@ -18,7 +18,7 @@ Production-ready releases use `YYYY-MM-DD`; development releases use `YYYY-MM-DD
 
 ### 2026-12-17-beta1
 
-- Added RSS/Atom feed management and Gemini-generated daily editions, with scheduling and an archive.
+- Added RSS/Atom feed and webpage sources, Gemini source recommendations and personalized daily editions, with scheduling and an archive.
 - Added a password-protected admin portal and SQLite database browser, backups, and maintenance actions.
 - Added Docker Compose and CasaOS configuration, a favicon, and a phone-friendly interface.
 
@@ -71,7 +71,7 @@ To update a custom-installed app, change the image tag in CasaOS to the desired 
 
 ## First-time setup
 
-Open **Admin** and sign in with `ADMIN_USERNAME` (default `admin`) and your password. Add and test RSS or Atom feeds, set your interests and Gemini model, then choose **Generate now**. If the key is not in the environment, enter it in settings. A blank key field preserves the stored value; use the checkbox to clear it. An environment key takes precedence. The schedule and edition dates are UTC, and regenerating on the same UTC day replaces that day's edition.
+Open **Admin** and sign in with `ADMIN_USERNAME` (default `admin`) and your password. Add and test RSS/Atom feeds or webpages, set your interests and Gemini model, or ask Gemini to recommend sources that you can review and add individually. During generation, Gemini selects and summarizes articles from enabled sources to match your interests. If the key is not in the environment, enter it in settings. A blank key field preserves the stored value; use the checkbox to clear it. An environment key takes precedence. The schedule and edition dates are UTC, and regenerating on the same UTC day replaces that day's edition.
 
 The database is `/data/newsletter.db` in the container. The database browser offers search, counts, JSON export, SQLite backup, vacuum and confirmed deletion of editions before a chosen date. SQLite backups include any stored API key; JSON exports omit it. Protect backups as carefully as credentials. `/health` is available for monitoring.
 
@@ -79,9 +79,9 @@ The database is `/data/newsletter.db` in the container. The database browser off
 
 Admin access is disabled until `ADMIN_PASSWORD` is set. HTTP Basic authentication does **not** encrypt credentials: use HTTPS via a trusted reverse proxy or VPN, and preserve the original `Host` header for form-origin checks. Do not expose the app directly to the public internet over HTTP. Restrict access to the data directory and backups; stored Gemini keys are plaintext in SQLite. Feed URLs are fetched by the server, so give admin credentials only to trusted users. The reader and archive are public to anyone who can reach the app.
 
-Use one app instance and one Uvicorn worker: the scheduler and generation lock are in-process. Scheduled runs require the container to be running at the scheduled time. Check `docker compose logs -f` for feed or generation errors. Feed failures do not stop other feeds; no edition is written when no valid stories are returned. Requests have timeouts and a feed size limit. The current schema is initialized on startup with SQLite `user_version=1`.
+Use one app instance and one Uvicorn worker: the scheduler and generation lock are in-process. Scheduled runs require the container to be running at the scheduled time. Check `docker compose logs -f` for source or generation errors. Source failures do not stop other sources; no edition is written when no valid stories are returned. Requests have timeouts and a 2 MB source size limit. The current schema is initialized on startup with SQLite `user_version=2`.
 
-Back up `/data/newsletter.db` using the database browser, especially before upgrades. To upgrade a Compose installation, pull the desired changes, then run `docker compose up -d --build`; keep the same data directory. To stop a Compose installation use `docker compose down` (the data directory remains).
+Back up `/data/newsletter.db` using the database browser, especially before upgrades. The app upgrades existing databases automatically to the current schema. To upgrade a Compose installation, pull the desired changes, then run `docker compose up -d --build`; keep the same data directory. To stop a Compose installation use `docker compose down` (the data directory remains).
 
 ## Local development and GitHub
 

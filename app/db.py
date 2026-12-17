@@ -39,7 +39,7 @@ def initialize():
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS feeds (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1
+                enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'feed'
             );
             CREATE TABLE IF NOT EXISTS editions (
                 id INTEGER PRIMARY KEY, date TEXT NOT NULL UNIQUE,
@@ -51,8 +51,11 @@ def initialize():
                 why_it_matters TEXT NOT NULL, source_name TEXT NOT NULL, source_url TEXT NOT NULL
             );
         """)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(feeds)")}
+        if "kind" not in columns:
+            conn.execute("ALTER TABLE feeds ADD COLUMN kind TEXT NOT NULL DEFAULT 'feed'")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
-        conn.execute("PRAGMA user_version = 1")
+        conn.execute("PRAGMA user_version = 2")
 
 
 def settings():

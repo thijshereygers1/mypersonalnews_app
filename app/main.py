@@ -2,6 +2,7 @@
 
 import base64
 import hmac
+import logging
 import os
 import sqlite3
 import tempfile
@@ -19,11 +20,12 @@ from fastapi.templating import Jinja2Templates
 from . import db, services
 
 BASE = Path(__file__).parent
+log = logging.getLogger(__name__)
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 scheduler = BackgroundScheduler(timezone="UTC")
 TABLES = ("feeds", "settings", "editions", "articles")
 COLUMNS = {
-    "feeds": ("id", "name", "url", "enabled"),
+    "feeds": ("id", "name", "url", "kind", "enabled"),
     "settings": ("key", "value"),
     "editions": ("id", "date", "title", "intro", "created_at"),
     "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url"),
@@ -140,7 +142,24 @@ def archive_day(request: Request, day: str):
 def admin(request: Request):
     with db.connect() as conn:
         feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
-    return render(request, "admin.html", feeds=feeds, status=services.status, key_from_env=bool(os.environ.get("GEMINI_API_KEY")))
+    return render(request, "admin.html", feeds=feeds, status=services.status,
+                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=None)
+
+
+@app.post("/admin/discover")
+def discover_sources(request: Request):
+    try:
+        discovered = services.recommend_sources()
+        message = None
+    except Exception:
+        log.exception("Source discovery failed")
+        discovered = []
+        message = "Source discovery failed. Check your Gemini settings and server logs."
+    with db.connect() as conn:
+        feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
+    return render(request, "admin.html", feeds=feeds, status=services.status,
+                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")),
+                  discovered=discovered, discovery_message=message)
 
 
 @app.post("/admin/settings")
@@ -169,17 +188,37 @@ async def save_settings(request: Request):
 async def save_feed(request: Request):
     form = await request.form()
     name, url = str(form.get("name", "")).strip(), str(form.get("url", "")).strip()
-    if not name or not services.valid_url(url):
-        return redirect("Enter a name and a valid HTTP(S) feed URL.", True)
+    kind = str(form.get("kind", "feed"))
+    if not name or not services.valid_url(url) or kind not in ("feed", "webpage"):
+        return redirect("Enter a name, source type and valid HTTP(S) URL.", True)
     feed_id = str(form.get("id", ""))
     if feed_id and not feed_id.isdecimal():
         return redirect("Invalid feed ID.", True)
     with db.connect() as conn:
         if feed_id:
-            conn.execute("UPDATE feeds SET name = ?, url = ?, enabled = ? WHERE id = ?", (name, url, int(bool(form.get("enabled"))), int(feed_id)))
+            conn.execute("UPDATE feeds SET name = ?, url = ?, enabled = ?, kind = ? WHERE id = ?",
+                         (name, url, int(bool(form.get("enabled"))), kind, int(feed_id)))
         else:
-            conn.execute("INSERT INTO feeds (name, url, enabled) VALUES (?, ?, ?)", (name, url, int(bool(form.get("enabled")))))
+            conn.execute("INSERT INTO feeds (name, url, enabled, kind) VALUES (?, ?, ?, ?)",
+                         (name, url, int(bool(form.get("enabled"))), kind))
     return redirect("Feed saved.")
+
+
+@app.post("/admin/sources/preview", response_class=HTMLResponse)
+async def preview_suggested_source(request: Request):
+    form = await request.form()
+    name = str(form.get("name", "")).strip()
+    url = str(form.get("url", "")).strip()
+    kind = str(form.get("kind", ""))
+    if not name or not services.valid_url(url) or kind not in ("feed", "webpage"):
+        return redirect("Enter a name, source type and valid HTTP(S) URL.", True)
+    try:
+        items = services.fetch_source(url, kind, 5)
+        return render(request, "preview.html", feed={"name": name, "url": url, "kind": kind},
+                      items=items, can_add=True)
+    except Exception:
+        log.exception("Suggested source preview failed")
+        return redirect("Source preview failed. Check the URL and server logs.", True)
 
 
 @app.post("/admin/feeds/{feed_id}/delete")
@@ -196,7 +235,7 @@ def preview_feed(request: Request, feed_id: int):
     if not feed:
         raise HTTPException(404)
     try:
-        items = services.fetch_feed(feed["url"], 5)
+        items = services.fetch_source(feed["url"], feed["kind"], 5)
         return render(request, "preview.html", feed=feed, items=items)
     except Exception:
         return redirect("Feed preview failed. Check the URL and server logs.", True)

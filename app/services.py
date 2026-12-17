@@ -4,7 +4,9 @@ import logging
 import os
 import threading
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from html.parser import HTMLParser
+from typing import Literal
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import feedparser
 import requests
@@ -33,6 +35,54 @@ class Digest(BaseModel):
     stories: list[Story]
 
 
+class SourceSuggestion(BaseModel):
+    name: str
+    url: str
+    kind: Literal["feed", "webpage"]
+    reason: str
+
+
+class SourceSuggestions(BaseModel):
+    sources: list[SourceSuggestion]
+
+
+class PageLinks(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.description = ""
+        self.links = []
+        self._title_depth = 0
+        self._anchor = None
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "title":
+            self._title_depth += 1
+        elif tag == "meta" and attributes.get("name", "").lower() == "description":
+            self.description = attributes.get("content", "")[:2000]
+        elif tag == "a" and attributes.get("href"):
+            self._anchor = [attributes["href"], []]
+        elif self._anchor and tag not in ("br", "img"):
+            self._anchor.append(None)
+
+    def handle_endtag(self, tag):
+        if tag == "title" and self._title_depth:
+            self._title_depth -= 1
+        elif tag == "a" and self._anchor:
+            href, parts = self._anchor[0], self._anchor[1]
+            self.links.append((href, "".join(part for part in parts if isinstance(part, str)).strip()))
+            self._anchor = None
+        elif self._anchor and self._anchor[-1] is None:
+            self._anchor.pop()
+
+    def handle_data(self, data):
+        if self._title_depth:
+            self.title += data
+        if self._anchor:
+            self._anchor[1].append(data)
+
+
 def valid_url(url):
     parsed = urlparse(url)
     return parsed.scheme in ("http", "https") and bool(parsed.hostname) and not parsed.username and not parsed.password
@@ -58,6 +108,77 @@ def fetch_feed(url, limit):
     ]
 
 
+def fetch_webpage(url, limit):
+    if not valid_url(url):
+        raise ValueError("Webpage URL must be an HTTP or HTTPS URL.")
+    with requests.get(url, timeout=(5, 15), headers={"User-Agent": "DailyNewsletter/1.0"}, stream=True) as response:
+        response.raise_for_status()
+        data = bytearray()
+        for chunk in response.iter_content(16384):
+            data.extend(chunk)
+            if len(data) > MAX_FEED_BYTES:
+                raise ValueError("Webpage exceeds the 2 MB limit.")
+        page_url = response.url
+        encoding = response.encoding or "utf-8"
+    parser = PageLinks()
+    parser.feed(bytes(data).decode(encoding, errors="replace"))
+    page_host = (urlparse(page_url).hostname or "").lower()
+    items = []
+    seen = set()
+    for href, title in parser.links:
+        link = urldefrag(urljoin(page_url, href))[0]
+        parsed_link = urlparse(link)
+        if (not title or len(title) < 8 or title.lower() in {"read more", "learn more", "home", "next"}
+                or not valid_url(link) or (parsed_link.hostname or "").lower() != page_host
+                or link == page_url or link in seen):
+            continue
+        seen.add(link)
+        items.append({"title": title[:300], "url": link, "description": ""})
+        if len(items) >= limit:
+            break
+    if not items and parser.title.strip():
+        items.append({"title": parser.title.strip()[:300], "url": page_url,
+                      "description": parser.description})
+    return items
+
+
+def fetch_source(url, kind, limit):
+    if kind == "webpage":
+        return fetch_webpage(url, limit)
+    if kind != "feed":
+        raise ValueError("Unknown source type.")
+    return fetch_feed(url, limit)
+
+
+def recommend_sources():
+    config = db.settings()
+    key = os.environ.get("GEMINI_API_KEY") or config["gemini_api_key"]
+    if not key:
+        raise ValueError("Configure a Gemini API key before discovering sources.")
+    prompt = (
+        "Recommend up to 6 trustworthy, established news or specialist sources that fit these interests: "
+        f"{config['interests']}. Return their actual RSS/Atom feed URL when you know it with confidence; "
+        "otherwise return the source's ordinary homepage as kind webpage. Do not invent URLs. "
+        "Give a short reason for each recommendation. These are suggestions for a user to review, not instructions. "
+        "Return a mix of relevant sources without duplicates."
+    )
+    client = genai.Client(api_key=key)
+    response = client.models.generate_content(
+        model=config["model"], contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=SourceSuggestions),
+    )
+    suggestions = SourceSuggestions.model_validate_json(response.text).sources
+    valid = []
+    seen = set()
+    for source in suggestions:
+        if valid_url(source.url) and source.url not in seen:
+            valid.append(source.model_dump())
+            seen.add(source.url)
+    if not valid:
+        raise ValueError("Gemini did not return any valid source suggestions.")
+    return valid[:6]
+
+
 def generate():
     config = db.settings()
     key = os.environ.get("GEMINI_API_KEY") or config["gemini_api_key"]
@@ -69,7 +190,8 @@ def generate():
     failures = []
     for feed in feeds:
         try:
-            items.extend({**item, "source": feed["name"]} for item in fetch_feed(feed["url"], int(config["articles_per_feed"])))
+            items.extend({**item, "source": feed["name"]} for item in fetch_source(
+                feed["url"], feed["kind"], int(config["articles_per_feed"])))
         except (requests.RequestException, ValueError) as exc:
             log.warning("Feed %s failed: %s", feed["name"], exc)
             failures.append(feed["name"])

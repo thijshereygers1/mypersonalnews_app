@@ -107,6 +107,19 @@ input:not([type=checkbox]), textarea {
   color: var(--ink);
   font: inherit;
 }
+select {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  margin-top: 7px;
+  padding: 11px 13px;
+  border: 1px solid #cbd4e2;
+  border-radius: 10px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+.suggestion-add { margin-top: 14px; }
 textarea { min-height: 110px; resize: vertical; }
 .check { display: flex; align-items: center; gap: 10px; min-height: 44px; font-weight: 500; }
 .check input { width: 20px; height: 20px; accent-color: var(--blue); }

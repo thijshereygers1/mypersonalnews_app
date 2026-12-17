@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <p class="eyebrow">Make it yours</p><h1>Admin portal</h1>
-<div class="actions"><a class="button secondary" href="/admin/db">Database browser</a><form method="post" action="/admin/generate"><button {% if status.running %}disabled{% endif %}>{% if status.running %}Generating…{% else %}Generate now{% endif %}</button></form></div>
+<div class="actions"><a class="button secondary" href="/admin/jobs">Job overview</a><a class="button secondary" href="/admin/db">Database browser</a><form method="post" action="/admin/generate"><button {% if status.running %}disabled{% endif %}>{% if status.running %}Generating…{% else %}Generate now{% endif %}</button></form></div>
 {% if status.message %}<div class="banner" role="status">{{ status.message }}</div>{% endif %}
 {% if status.running %}<meta http-equiv="refresh" content="5">{% endif %}
 {% if standard_sections is defined %}

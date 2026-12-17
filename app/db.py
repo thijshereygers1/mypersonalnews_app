@@ -143,7 +143,11 @@ def initialize():
             conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
         if "language" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
             conn.execute("ALTER TABLE articles ADD COLUMN language TEXT NOT NULL DEFAULT ''")
-        has_scheduled = "scheduled" in {row["name"] for row in conn.execute("PRAGMA table_info(generation_jobs)")}
+        job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(generation_jobs)")}
+        for column in ("created_at", "started_at", "finished_at"):
+            if column not in job_columns:
+                conn.execute(f"ALTER TABLE generation_jobs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        has_scheduled = "scheduled" in job_columns
         if not has_scheduled:
             conn.execute("ALTER TABLE generation_jobs ADD COLUMN scheduled INTEGER NOT NULL DEFAULT 0")
         if "active" not in {row["name"] for row in conn.execute("PRAGMA table_info(section_schedules)")}:

@@ -289,6 +289,26 @@ class NewsletterTests(unittest.TestCase):
                 services.generate_section("Sports", "2026-01-01")
         self.assertIn("New sports", self.client.get("/archive/2026-01-01/sections?section=Sports").text)
 
+    def test_job_overview(self):
+        self.assertEqual(self.client.get("/admin/jobs").status_code, 401)
+        self.assertIn("No jobs are queued", self.client.get("/admin/jobs", auth=self.auth).text)
+        with patch("app.services.dispatch_generation"):
+            self.assertTrue(services.start_generation("Sports"))
+        with db.connect() as conn:
+            jobs = conn.execute("SELECT section, created_at FROM generation_jobs ORDER BY id").fetchall()
+            self.assertEqual([row["section"] for row in jobs], ["Sports", services.FRONT_PAGE_JOB])
+            self.assertTrue(all(row["created_at"] for row in jobs))
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, message, started_at, finished_at)
+                            VALUES ('', '2026-01-01', 'failed', ?, 'Boom happened', ?, ?)""", (now, now, now))
+        page = self.client.get("/admin/jobs", auth=self.auth).text
+        self.assertIn("Sports", page)
+        self.assertIn("Front page", page)
+        self.assertNotIn(services.FRONT_PAGE_JOB, page)
+        self.assertIn("queued", page)
+        self.assertIn("Boom happened", page)
+        self.assertIn("/admin/jobs", self.client.get("/admin", auth=self.auth).text)
+
     def test_section_schedules_and_job_cancellation(self):
         result = self.post("/admin/sections/Sports/schedule", {"schedule": "09:45", "enabled": "on"})
         self.assertEqual(result.status_code, 303)
@@ -328,6 +348,7 @@ class NewsletterTests(unittest.TestCase):
             jobs = conn.execute("SELECT section, scheduled FROM generation_jobs ORDER BY id").fetchall()
             self.assertEqual([tuple(row) for row in jobs],
                              [("Science", 1), ("Sports", 1), (services.FRONT_PAGE_JOB, 1)])
+            self.assertTrue(all(row["created_at"] for row in conn.execute("SELECT created_at FROM generation_jobs")))
             conn.execute("UPDATE settings SET value = 'Science, Sports, Art' WHERE key = 'interests'")
             conn.execute("INSERT INTO section_schedules (section, schedule, enabled) VALUES ('Art', '03:00', 1)")
         with patch("app.services.dispatch_generation"):
@@ -388,6 +409,7 @@ class NewsletterTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual([row["section"] for row in conn.execute(
                 "SELECT section FROM generation_jobs ORDER BY id")], ["Science", "Sports", services.FRONT_PAGE_JOB])
+            self.assertTrue(all(row["created_at"] for row in conn.execute("SELECT created_at FROM generation_jobs")))
 
     def test_schedule_survives_topic_capitalization_change(self):
         with db.connect() as conn:

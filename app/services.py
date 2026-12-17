@@ -853,8 +853,8 @@ def run_generation(job):
                              else generate_section(job["section"], job["edition_date"]) if job["section"]
                              else generate(job["edition_date"]))
         with db.connect() as conn:
-            conn.execute("UPDATE generation_jobs SET state = 'done', message = ? WHERE id = ?",
-                         (status["message"], job["id"]))
+            conn.execute("UPDATE generation_jobs SET state = 'done', message = ?, finished_at = ? WHERE id = ?",
+                         (status["message"], datetime.now(timezone.utc).isoformat(), job["id"]))
             conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job["id"],))
     except TransientGenerationError as exc:
         now = datetime.now(timezone.utc)
@@ -863,21 +863,22 @@ def run_generation(job):
         next_at = now + timedelta(minutes=delay)
         status["message"] = f"{exc} Automatic retry at {next_at:%Y-%m-%d %H:%M} UTC."
         with db.connect() as conn:
-            conn.execute("UPDATE generation_jobs SET state = 'retry', next_at = ?, attempts = ?, message = ? WHERE id = ?",
-                         (next_at.isoformat(), attempts, status["message"], job["id"]))
+            conn.execute("UPDATE generation_jobs SET state = 'retry', next_at = ?, attempts = ?, message = ?, finished_at = ? WHERE id = ?",
+                         (next_at.isoformat(), attempts, status["message"], now.isoformat(), job["id"]))
         log.warning("Generation deferred: %s", status["message"])
     except GenerationError as exc:
         log.warning("Edition generation could not proceed: %s", exc)
         status["message"] = str(exc)
         with db.connect() as conn:
-            conn.execute("UPDATE generation_jobs SET state = 'failed', message = ? WHERE id = ?", (str(exc), job["id"]))
+            conn.execute("UPDATE generation_jobs SET state = 'failed', message = ?, finished_at = ? WHERE id = ?",
+                         (str(exc), datetime.now(timezone.utc).isoformat(), job["id"]))
             conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job["id"],))
     except Exception:
         log.exception("Edition generation failed")
         status["message"] = "Generation failed. Check your settings, feeds and server logs."
         with db.connect() as conn:
-            conn.execute("UPDATE generation_jobs SET state = 'failed', message = ? WHERE id = ?",
-                         (status["message"], job["id"]))
+            conn.execute("UPDATE generation_jobs SET state = 'failed', message = ?, finished_at = ? WHERE id = ?",
+                         (status["message"], datetime.now(timezone.utc).isoformat(), job["id"]))
             conn.execute("DELETE FROM generation_checkpoints WHERE job_id = ?", (job["id"],))
     finally:
         job_context.job_id = None
@@ -890,11 +891,11 @@ def start_generation(section=""):
         return False
     now = datetime.now(timezone.utc)
     with db.connect() as conn:
-        conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
-                        VALUES (?, ?, 'queued', ?)""", (section, now.date().isoformat(), now.isoformat()))
+        conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, created_at)
+                        VALUES (?, ?, 'queued', ?, ?)""", (section, now.date().isoformat(), now.isoformat(), now.isoformat()))
         if section:
-            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
-                            VALUES (?, ?, 'queued', ?)""", (FRONT_PAGE_JOB, now.date().isoformat(), now.isoformat()))
+            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, created_at)
+                            VALUES (?, ?, 'queued', ?, ?)""", (FRONT_PAGE_JOB, now.date().isoformat(), now.isoformat(), now.isoformat()))
     dispatch_generation()
     return True
 
@@ -903,9 +904,9 @@ def start_edition_generation():
     sections = available_sections()
     now = datetime.now(timezone.utc)
     with db.connect() as conn:
-        conn.executemany("""INSERT INTO generation_jobs (section, edition_date, state, next_at)
-                            VALUES (?, ?, 'queued', ?)""",
-                         [(section, now.date().isoformat(), now.isoformat())
+        conn.executemany("""INSERT INTO generation_jobs (section, edition_date, state, next_at, created_at)
+                            VALUES (?, ?, 'queued', ?, ?)""",
+                         [(section, now.date().isoformat(), now.isoformat(), now.isoformat())
                           for section in [*sections, FRONT_PAGE_JOB]])
     dispatch_generation()
 
@@ -929,12 +930,12 @@ def start_scheduled_section(section):
                WHERE edition_date = ? AND scheduled = 1 GROUP BY section""", (day,))}
         if section not in existing:
             existing[section] = conn.execute(
-                """INSERT INTO generation_jobs (section, edition_date, state, next_at, scheduled)
-                   VALUES (?, ?, 'queued', ?, 1)""", (section, day, now.isoformat())).lastrowid
+                """INSERT INTO generation_jobs (section, edition_date, state, next_at, scheduled, created_at)
+                   VALUES (?, ?, 'queued', ?, 1, ?)""", (section, day, now.isoformat(), now.isoformat())).lastrowid
         if (expected <= existing.keys()
                 and max(existing[name] for name in expected) > existing.get(FRONT_PAGE_JOB, 0)):
-            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, scheduled)
-                            VALUES (?, ?, 'queued', ?, 1)""", (FRONT_PAGE_JOB, day, now.isoformat()))
+            conn.execute("""INSERT INTO generation_jobs (section, edition_date, state, next_at, scheduled, created_at)
+                            VALUES (?, ?, 'queued', ?, 1, ?)""", (FRONT_PAGE_JOB, day, now.isoformat(), now.isoformat()))
     dispatch_generation()
 
 
@@ -950,7 +951,8 @@ def dispatch_generation():
             if not job or job["next_at"] > datetime.now(timezone.utc).isoformat():
                 lock.release()
                 return False
-            conn.execute("UPDATE generation_jobs SET state = 'running' WHERE id = ?", (job["id"],))
+            conn.execute("UPDATE generation_jobs SET state = 'running', started_at = ?, finished_at = '' WHERE id = ?",
+                         (datetime.now(timezone.utc).isoformat(), job["id"]))
         label = "the front page" if job["section"] == FRONT_PAGE_JOB else job["section"] or "the full edition"
         status.update(running=True, message=f"Generating {label}…")
         threading.Thread(target=run_generation, args=(dict(job),), daemon=True).start()

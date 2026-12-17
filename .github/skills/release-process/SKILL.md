@@ -9,7 +9,7 @@ Use this skill when preparing a production or development release of this reposi
 
 1. Check the worktree and current release/tag state. Keep unrelated user changes intact.
 2. Run the test suite with `python -m unittest discover -s tests`. Resolve failures before release.
-3. Choose the release version using the convention in `README.md`: production is `YYYY-MM-DD`; development is `YYYY-MM-DD-beta1`. Use the release date in UTC.
+3. Choose the release version using the convention in `README.md`: production is `YYYY-MM-DD`; development is `YYYY-MM-DD-betaN`, starting at `beta1` and incrementing for each beta on that UTC date. Never reuse an existing tag.
 4. Update the release notes in `README.md` and every default image-tag reference in `.env.example`, `docker-compose.yml`, and `docker-compose.casaos.yml`.
 5. Confirm the changed documentation, tests, and version references are consistent. Build the container if Docker is available.
 6. Commit the release changes, then create and push the matching Git tag. Mark development releases as pre-releases.

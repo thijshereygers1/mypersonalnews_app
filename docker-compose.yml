@@ -1,6 +1,6 @@
 services:
   newsletter:
-    image: ghcr.io/thijshereygers1/mypersonalnews_app:${APP_VERSION:-2026-12-17}
+    image: ghcr.io/thijshereygers1/mypersonalnews_app:${APP_VERSION:-2026-12-17-beta2}
     restart: unless-stopped
     ports:
       - "${PORT:-8080}:8080"

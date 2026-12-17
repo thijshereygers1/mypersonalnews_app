@@ -17,6 +17,26 @@
 <label class="check"><input type="checkbox" name="clear_key"> Clear stored API key</label>
 <div class="wide"><button>Save settings</button></div>
 </form></section>
+<section class="panel"><h2>Locations</h2>
+<p>Save up to 10 locations for geographic news relevance and daily weather with a seven-day forecast. Changes apply when the next edition is generated. Locations are shared across this installation.</p>
+{% for location in locations %}<div class="list-item location-row"><span>{{ location.name }}</span><form method="post" action="/admin/locations/{{ location.id }}/delete"><button class="secondary">Remove</button></form></div>{% else %}<p>No locations saved.</p>{% endfor %}
+<form method="post" action="/admin/locations/search" class="search"><label>Find a city or town<input name="query" minlength="2" maxlength="100" required placeholder="e.g. Antwerp"></label><button>Search locations</button></form>
+{% if location_matches is defined %}
+{% for location in location_matches %}<div class="list-item"><form method="post" action="/admin/locations"><strong>{{ location.name }}</strong>
+<input type="hidden" name="name" value="{{ location.name }}"><input type="hidden" name="latitude" value="{{ location.latitude }}"><input type="hidden" name="longitude" value="{{ location.longitude }}"><button class="secondary">Add location</button></form></div>
+{% else %}<p role="status">No locations found. Try a nearby city or a different spelling.</p>{% endfor %}
+{% endif %}
+<small>Location search and forecasts are provided by <a href="https://open-meteo.com/">Open-Meteo</a>, with geocoding based on <a href="https://www.geonames.org/">GeoNames</a>. Search terms and saved coordinates are sent to this provider.</small>
+</section>
+{% if discovery_articles %}
+<section class="panel"><h2>Discovery feedback</h2><p>Review recent discovery stories here. Feedback updates the shared interest profile without showing it on the newspaper.</p>
+{% for story in discovery_articles %}<div class="list-item"><h3>{{ story.title }}</h3><p>{{ story.topic }}</p>
+{% if story.interested is none %}
+<form method="post" action="/admin/exploration/{{ story.id }}/feedback" class="actions"><button name="vote" value="interested">Interesting</button><button name="vote" value="not_interested" class="secondary">Not interesting</button></form>
+{% elif story.interested %}<p>Feedback: interesting</p>{% else %}<p>Feedback: not interesting</p>{% endif %}
+{% if story.followed %}<p>Topic feed already added</p>{% else %}<form method="post" action="/admin/exploration/{{ story.id }}/follow"><button class="secondary">Follow this topic feed</button></form>{% endif %}
+</div>{% endfor %}</section>
+{% endif %}
 <section class="panel"><h2>Discover sources for your interests</h2><p>Gemini can suggest relevant RSS feeds and webpages based on your topics. Review each suggestion and preview it before relying on it; source suggestions are not added automatically.</p>
 <form method="post" action="/admin/discover"><button>Ask Gemini for source ideas</button></form>
 {% if discovery_message %}<p class="banner error" role="alert">{{ discovery_message }}</p>{% endif %}

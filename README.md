@@ -1,10 +1,14 @@
 # Daily Newsletter
 
-A self-hosted web briefing built from your RSS/Atom feeds. FastAPI serves the reader and password-protected admin portal; SQLite stores feeds, settings, editions and articles; APScheduler runs one daily job; and the official Google Gen AI SDK asks Gemini for structured, deduplicated stories. The reader has an archive and search, and the admin includes feed previews and a database browser.
+A self-hosted daily newspaper built from your RSS/Atom feeds. FastAPI serves the reader and password-protected admin portal; SQLite stores feeds, settings, editions and articles; APScheduler runs one daily job; and the official Google Gen AI SDK asks Gemini for structured, deduplicated stories. The classic broadsheet reader includes on-demand article translation and expansion, source images when available, local weather, an archive and search. The admin includes feed previews and a database browser.
 
 ## Web interface
 
-The reader displays your daily edition (shown here with example stories):
+The reader displays your daily edition with a serif masthead, ruled sections and responsive newspaper columns. The screenshot below shows the earlier card-based reader with example stories:
+
+The front page features up to three distinct stories Gemini ranks as most important among the supplied sources, plus discovery and weather. If an edition has fewer than three stories, it shows those available. Rankings are saved with the edition; older editions and editions where Gemini returns an invalid ranking show up to three stories in publication order with a clear notice. The rankings are AI judgments, not an objective measure of importance.
+
+Local News, Sports, Politics and Finance, plus other categories present in the edition, are available through separate section views. Empty sections are labeled rather than filled with invented stories. Gemini is asked to select a balance of general news and your interests from enabled sources; add local and subject-specific feeds to improve coverage. Section links preserve the date when browsing archived editions.
 
 ![Daily newsletter reader with example stories](images/reader.png)
 
@@ -15,6 +19,16 @@ The admin portal lets you configure the newsletter and manage feeds:
 ## Releases
 
 Production-ready releases use `YYYY-MM-DD`; development releases use `YYYY-MM-DD-betaN`, starting at `beta1` and incrementing for each beta on that UTC date (`beta2`, `beta3`, and so on). The date is the release date. Keep release notes alongside each version and mark beta releases as pre-releases when publishing on GitHub.
+
+### 2026-12-17-beta4
+
+- Introduce a classic newspaper front page with three ranked top stories and separate Local News, Sports, Politics, Finance and additional section views.
+- Restore **Explore something new** with authenticated Interesting / Not interesting voting in the reader, without displaying the saved interest list.
+- Add on-demand article translation in eight languages and Expand / Collapse explanations, with shared per-edition caching.
+- Display source images where available and add a shared list of up to 10 locations for geographic news relevance.
+- Include weather icons, a full local day's hourly forecast and a seven-day forecast per location, saved with each edition.
+- Upgrade existing databases to schema 5 without losing editions; unranked editions show a labeled publication-order fallback.
+- Live Gemini and weather-provider responses remain unverified in the development environment; external weather DNS resolution was unavailable.
 
 ### 2026-12-17-beta3
 
@@ -52,7 +66,7 @@ An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.d
    chmod 600 .env
    ```
 
-2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`), `DATA_DIR` (host directory, default `./data`) and `APP_VERSION` (image tag, default `2026-12-17-beta3`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
+2. Edit `.env` and replace `ADMIN_PASSWORD` with a long, unique password. Optionally set `ADMIN_USERNAME`, `GEMINI_API_KEY`, `PORT` (host port, default `8080`), `DATA_DIR` (host directory, default `./data`) and `APP_VERSION` (image tag, default `2026-12-17-beta4`). The data directory must be writable by the container. Alternatively, enter the Gemini key in the admin portal after installation. Keep `.env` private.
 3. Pull the selected image and start the app from the repository directory:
 
    ```sh
@@ -64,7 +78,7 @@ An amd64 or arm64 machine, [Docker Engine and the Compose plugin](https://docs.d
 
 ## Install as a custom CasaOS app
 
-Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. The tag-publish workflow creates multi-architecture images at `ghcr.io/thijshereygers1/mypersonalnews_app`; choose a published tag such as `2026-12-17-beta3` in the image field to install that version.
+Choose this method **instead of** the Docker Compose installation above; do not run both on the same port or data directory. CasaOS and Docker must already be installed on the host. The tag-publish workflow creates multi-architecture images at `ghcr.io/thijshereygers1/mypersonalnews_app`; choose a published tag such as `2026-12-17-beta4` in the image field to install that version.
 
 In the CasaOS dashboard, import the CasaOS-specific Compose file from:
 
@@ -74,7 +88,7 @@ https://raw.githubusercontent.com/thijshereygers1/mypersonalnews_app/main/docker
 
 This file uses literal image, port, and volume values because CasaOS's Compose importer does not resolve Docker Compose variable interpolation in those fields. The regular `docker-compose.yml` remains configurable with `.env` for Docker Compose users.
 
-1. Open **App Store → Custom Install** (the wording may vary by CasaOS version) and import the URL above. The template uses image tag `2026-12-17-beta3`; change the tag in CasaOS to select another published version.
+1. Open **App Store → Custom Install** (the wording may vary by CasaOS version) and import the URL above. The template uses image tag `2026-12-17-beta4`; change the tag in CasaOS to select another published version.
 2. Add a TCP port mapping: host `8080` to container `8080`. Choose a different unused host port if needed, and set the dashboard web UI port to that host port.
 3. Add a volume mapping: host `/DATA/AppData/daily-newsletter` to container `/data`. Ensure the host directory is writable by the container; this is where the database persists.
 4. The CasaOS template defaults to `ADMIN_USERNAME=admin` and `ADMIN_PASSWORD=admin`. Change the password to a long, unique value before installing, especially if the app will be reachable by other devices. Optionally set `GEMINI_API_KEY`, or enter the key later in the admin portal.
@@ -88,7 +102,25 @@ To update a custom-installed app, change the image tag in CasaOS to the desired 
 
 Open **Admin** and sign in with `ADMIN_USERNAME` (default `admin`) and your password. Add and test RSS/Atom feeds or webpages, set your interests and Gemini model, or ask Gemini to recommend sources that you can review and add individually. During generation, Gemini selects and summarizes articles from enabled sources to match your interests. If the key is not in the environment, enter it in settings. A blank key field preserves the stored value; use the checkbox to clear it. An environment key takes precedence. The schedule and edition dates are UTC, and regenerating on the same UTC day replaces that day's edition.
 
-Each edition can also include **Explore something new**: Gemini proposes topics outside your saved interests, selects articles from English-language Google News topic-search feeds (US edition), and summarizes them. Choose **Interesting** after reading to add the topic to the shared interest list, or **Not interesting** to discourage that topic in later discovery. Feedback is recorded once per article and survives edition replacement. **Follow this topic feed** separately adds the corresponding Google News search feed to your sources; it does not follow the original publisher. These actions require admin sign-in. Disable discovery in newsletter settings if unwanted. Discovery sends your interests and rejected topics to Gemini, makes additional Gemini and Google News requests, and may incur extra charges; unavailable discovery does not prevent publishing the regular edition. Gemini may suggest imperfect topics or summaries, so review original articles.
+Each edition can also include **Explore something new**: Gemini proposes topics outside your saved interests, selects articles from English-language Google News topic-search feeds (US edition), and summarizes them. Choose **Interesting** on a discovery article to add its topic to the shared interest list, or **Not interesting** to discourage it in later discovery. Voting requires admin sign-in and returns you to the edition; the saved interest list is not displayed on the newspaper. Feedback is recorded once per article and survives edition replacement. In **Admin → Discovery feedback**, review the 20 most recent discovery articles; **Follow this topic feed** separately adds the corresponding Google News search feed to your sources, not the original publisher. These actions require admin sign-in. Disable discovery in newsletter settings if unwanted. Discovery sends your interests and rejected topics to Gemini, makes additional Gemini and Google News requests, and may incur extra charges; unavailable discovery does not prevent publishing the regular edition. Gemini may suggest imperfect topics or summaries, so review original articles.
+
+### Reading, languages and expanded stories
+
+Use **Article language** to translate the displayed article headlines, summaries, why-it-matters notes and edition introduction into Dutch, English, French, German, Spanish, Italian, Portuguese or Arabic without navigating away. **Original** restores the published text; source links and saved editions never change. Section names, weather and interface controls remain in English. Arabic article text uses right-to-left layout. Translation applies to this app's text, not the publisher's website.
+
+Each story has an **Expand / Collapse** button for a longer AI-generated explanation based only on the supplied feed material and published summary, in the selected article language. This is not a copy of the publisher's full article, does not bypass paywalls, and cannot supply facts absent from the source material. Older editions without retained feed details can still expand their existing summary, with limited detail. The source link remains available for verification.
+
+Translation and expansion require JavaScript and a configured Gemini key. Requests send the displayed text (and retained feed excerpt for expansion) to Gemini and may incur charges. Results are shared and cached in SQLite per edition, language and story; regenerating or deleting an edition removes its cached results. Only one uncached reader request runs at a time, with at least five seconds between starts. Failures are shown inline and leave the original content intact. The reader endpoints are public to anyone who can reach the app, so restrict network access if you do not want readers triggering billable Gemini requests; caching and throttling are not a spending limit.
+
+Source images are taken from RSS/Atom media metadata or excerpt images, and from Open Graph/image metadata when a webpage is itself the source item. No image is invented or fetched from unrelated stories. Missing or broken images leave a text-only story; existing archived stories without image metadata remain text-only. Images are loaded directly from the source with no referrer; the image host still sees the reader's IP address. Attribution identifies the feed, not necessarily the photographer; only configure sources whose image usage terms permit display.
+
+### Locations and weather
+
+In **Admin → Locations**, search for a city or town, select the matching region/country, and save up to 10 locations. Remove locations individually. Locations are shared across this installation, not personal accounts. They add geographic relevance when Gemini selects from your enabled sources; they do not automatically add local feeds, so add suitable regional sources for local coverage.
+
+The next generated edition includes an hour-by-hour forecast for the full local day and a seven-day forecast (including that day) for each saved location. Both include conditions, weather icons, temperatures in Celsius and precipitation chances. Hourly times use a 24-hour clock and the location's timezone; scroll horizontally to see the entire day. A daylight-saving transition may have 23 or 25 hours. Forecasts are saved with the edition, not refreshed when an archive is opened; past hours are forecasts, not observations. Icons also appear for previously saved forecasts. Removing a location leaves historical forecasts intact. Existing editions without hourly data show it as unavailable; regenerate an edition to add it. Unavailable hourly data does not prevent the weekly forecast or news from being published.
+
+Search uses Open-Meteo's geocoding service and sends the search term; forecasts send saved coordinates to Open-Meteo. Saved location names are also sent to Gemini for news relevance. Weather data is attributed to [Open-Meteo](https://open-meteo.com/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); geocoding is based on [GeoNames](https://www.geonames.org/). The configured public Open-Meteo endpoints require no key and are intended for non-commercial use; review the provider's current terms and limits before deployment. Live weather/geocoding connectivity could not be verified in the development environment because external DNS resolution was unavailable.
 
 The database is `/data/newsletter.db` in the container. The database browser offers search, counts, JSON export, SQLite backup, vacuum and confirmed deletion of editions before a chosen date. SQLite backups include any stored API key; JSON exports omit it. Protect backups as carefully as credentials. `/health` is available for monitoring.
 
@@ -98,7 +130,7 @@ If Gemini reports HTTP 503, the selected model is temporarily busy: try again la
 
 Admin access is disabled until `ADMIN_PASSWORD` is set. HTTP Basic authentication does **not** encrypt credentials: use HTTPS via a trusted reverse proxy or VPN, and preserve the original `Host` header for form-origin checks. Do not expose the app directly to the public internet over HTTP. Restrict access to the data directory and backups; stored Gemini keys are plaintext in SQLite. Feed URLs are fetched by the server, so give admin credentials only to trusted users. The reader and archive are public to anyone who can reach the app; the interest profile and discovery feedback are shared, not per-user.
 
-Use one app instance and one Uvicorn worker: the scheduler and generation lock are in-process. Scheduled runs require the container to be running at the scheduled time. Check `docker compose logs -f` for source or generation errors. Source failures do not stop other sources; no edition is written when no valid stories are returned. Requests have timeouts and a 2 MB source size limit. The current schema is initialized on startup with SQLite `user_version=3`.
+Use one app instance and one Uvicorn worker: the scheduler, generation lock and reader-request throttle are in-process. Scheduled runs require the container to be running at the scheduled time. Check `docker compose logs -f` for source or generation errors. Source failures do not stop other sources; no edition is written when no valid stories are returned. Requests have timeouts and a 2 MB source size limit. The current schema is initialized on startup with SQLite `user_version=5`; migration preserves existing editions and adds front-page rankings, locations, weather snapshots, retained source excerpts, image URLs and cached reader content.
 
 Back up `/data/newsletter.db` using the database browser, especially before upgrades. The app upgrades existing databases automatically to the current schema. To upgrade a Compose installation, pull the desired changes, then run `docker compose up -d --build`; keep the same data directory. To stop a Compose installation use `docker compose down` (the data directory remains).
 

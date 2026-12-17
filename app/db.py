@@ -61,12 +61,35 @@ def initialize():
                 source_url TEXT PRIMARY KEY, topic TEXT NOT NULL,
                 interested INTEGER NOT NULL CHECK (interested IN (0, 1))
             );
+            CREATE TABLE IF NOT EXISTS locations (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                latitude REAL NOT NULL, longitude REAL NOT NULL,
+                UNIQUE(latitude, longitude)
+            );
+            CREATE TABLE IF NOT EXISTS edition_weather (
+                edition_id INTEGER NOT NULL REFERENCES editions(id) ON DELETE CASCADE,
+                location_id INTEGER NOT NULL,
+                location_name TEXT NOT NULL, forecast TEXT NOT NULL,
+                PRIMARY KEY (edition_id, location_id)
+            );
+            CREATE TABLE IF NOT EXISTS reader_content (
+                edition_id INTEGER NOT NULL REFERENCES editions(id) ON DELETE CASCADE,
+                content_key TEXT NOT NULL, content TEXT NOT NULL,
+                PRIMARY KEY (edition_id, content_key)
+            );
         """)
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(feeds)")}
         if "kind" not in columns:
             conn.execute("ALTER TABLE feeds ADD COLUMN kind TEXT NOT NULL DEFAULT 'feed'")
+        for table in ("articles", "exploration_articles"):
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column in ("image_url", "source_description"):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        if "front_rank" not in {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}:
+            conn.execute("ALTER TABLE articles ADD COLUMN front_rank INTEGER")
         conn.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", DEFAULTS.items())
-        conn.execute("PRAGMA user_version = 3")
+        conn.execute("PRAGMA user_version = 5")
 
 
 def settings():

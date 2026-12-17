@@ -2,7 +2,9 @@
 
 import base64
 import hmac
+import json
 import logging
+import math
 import os
 import sqlite3
 import tempfile
@@ -17,21 +19,26 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
-from . import db, services
+from . import db, reader, services, weather
 
 BASE = Path(__file__).parent
 log = logging.getLogger(__name__)
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 scheduler = BackgroundScheduler(timezone="UTC")
-TABLES = ("feeds", "settings", "editions", "articles", "exploration_articles", "exploration_feedback")
+TABLES = ("feeds", "settings", "editions", "articles", "exploration_articles", "exploration_feedback",
+          "locations", "edition_weather", "reader_content")
 COLUMNS = {
     "feeds": ("id", "name", "url", "kind", "enabled"),
     "settings": ("key", "value"),
     "editions": ("id", "date", "title", "intro", "created_at"),
-    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url"),
-    "exploration_articles": ("id", "edition_id", "topic", "title", "summary", "why_it_matters", "source_url", "feed_name", "feed_url"),
+    "articles": ("id", "edition_id", "category", "title", "summary", "why_it_matters", "source_name", "source_url", "image_url", "source_description", "front_rank"),
+    "exploration_articles": ("id", "edition_id", "topic", "title", "summary", "why_it_matters", "source_url", "feed_name", "feed_url", "image_url", "source_description"),
     "exploration_feedback": ("source_url", "topic", "interested"),
+    "locations": ("id", "name", "latitude", "longitude"),
+    "edition_weather": ("edition_id", "location_id", "location_name", "forecast"),
+    "reader_content": ("edition_id", "content_key", "content"),
 }
 SEARCH_QUERIES = {}
 for name, columns in COLUMNS.items():
@@ -42,6 +49,23 @@ for name, columns in COLUMNS.items():
         f"SELECT COUNT(*) FROM {name} WHERE {condition}",
         f"SELECT * FROM {name} WHERE {condition} LIMIT 50 OFFSET ?",
     )
+
+NEWS_SECTIONS = ("Local News", "Sports", "Politics", "Finance")
+SECTION_ALIASES = {
+    "local": "Local News", "local news": "Local News",
+    "sport": "Sports", "sports": "Sports",
+    "politics": "Politics", "political": "Politics",
+    "finance": "Finance", "financial": "Finance", "business": "Finance",
+}
+
+
+def newspaper_sections(articles):
+    sections = {name: [] for name in NEWS_SECTIONS}
+    for article in articles:
+        category = article["category"].strip() or "Other News"
+        name = SECTION_ALIASES.get(category.casefold(), category)
+        sections.setdefault(name, []).append(article)
+    return sections
 
 
 def schedule_job():
@@ -90,7 +114,15 @@ async def protect_admin(request, call_next):
 
 
 def render(request, name, **context):
-    return templates.TemplateResponse(request=request, name=name, context={"config": db.settings(), **context})
+    with db.connect() as conn:
+        locations = conn.execute("SELECT * FROM locations ORDER BY id").fetchall()
+        discovery_articles = conn.execute(
+            """SELECT a.*, f.interested, EXISTS(SELECT 1 FROM feeds WHERE url = a.feed_url) AS followed
+               FROM exploration_articles a LEFT JOIN exploration_feedback f ON a.source_url = f.source_url
+               JOIN editions e ON e.id = a.edition_id ORDER BY e.date DESC, a.id DESC LIMIT 20"""
+        ).fetchall() if name == "admin.html" else []
+    return templates.TemplateResponse(request=request, name=name, context={
+        "config": db.settings(), "locations": locations, "discovery_articles": discovery_articles, **context})
 
 
 def redirect(message, error=False, path="/admin"):
@@ -105,24 +137,60 @@ def health():
     return {"status": "ok"}
 
 
-def edition_page(request, day=None):
+def edition_page(request, day=None, section=None):
     with db.connect() as conn:
+        conn.execute("BEGIN")
         edition = conn.execute("SELECT * FROM editions " + ("WHERE date = ?" if day else "ORDER BY date DESC LIMIT 1"), (day,) if day else ()).fetchone()
         if day and not edition:
             raise HTTPException(404, "Edition not found")
-        articles = conn.execute("SELECT * FROM articles WHERE edition_id = ? ORDER BY category, id", (edition["id"],)).fetchall() if edition else []
+        articles = conn.execute("SELECT * FROM articles WHERE edition_id = ? ORDER BY id", (edition["id"],)).fetchall() if edition else []
         exploration = conn.execute(
             """SELECT a.*, f.interested, EXISTS(SELECT 1 FROM feeds WHERE url = a.feed_url) AS followed
                FROM exploration_articles a LEFT JOIN exploration_feedback f ON f.source_url = a.source_url
                WHERE a.edition_id = ? ORDER BY a.id""", (edition["id"],)
         ).fetchall() if edition else []
         dates = [row["date"] for row in conn.execute("SELECT date FROM editions ORDER BY date DESC")]
-    return render(request, "edition.html", edition=edition, articles=articles, exploration=exploration, dates=dates)
+        forecasts = [{"name": row["location_name"], **json.loads(row["forecast"])} for row in conn.execute(
+            "SELECT * FROM edition_weather WHERE edition_id = ? ORDER BY location_name",
+            (edition["id"],))] if edition else []
+    sections = newspaper_sections(articles)
+    if section is not None and section not in sections:
+        raise HTTPException(404, "Section not found")
+    ranked = [article for article in articles if article["front_rank"] is not None]
+    ranking_available = len(ranked) == min(3, len(articles)) and bool(ranked)
+    front_stories = sorted(ranked, key=lambda article: article["front_rank"]) if ranking_available else articles[:3]
+    return render(request, "edition.html", edition=edition, articles=articles, exploration=exploration,
+                  dates=dates, forecasts=forecasts, languages=reader.LANGUAGES,
+                  sections=sections, section=section, front_stories=front_stories,
+                  ranking_available=ranking_available, archive_view=bool(day), weather_icon=weather.icon_for_condition)
+
+
+@app.post("/reader/{edition_id}/{kind}/{value}")
+def reader_content(request: Request, edition_id: int, kind: str, value: str,
+                   language: str = "original", version: str = ""):
+    origin = urlparse(request.headers.get("origin", ""))
+    if origin.scheme not in ("http", "https") or origin.netloc != request.headers.get("host"):
+        raise HTTPException(403, "Invalid request origin")
+    try:
+        return JSONResponse(reader.content(edition_id, kind, value, language, version),
+                            headers={"Cache-Control": "no-store"})
+    except reader.ReaderError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except services.GenerationError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except Exception:
+        log.exception("Reader content generation failed")
+        raise HTTPException(502, "Could not generate reader content. Try again later; the original article is unchanged.")
 
 
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request):
     return edition_page(request)
+
+
+@app.get("/sections", response_class=HTMLResponse)
+def section_page(request: Request, section: str):
+    return edition_page(request, section=section)
 
 
 @app.get("/archive", response_class=HTMLResponse)
@@ -146,12 +214,66 @@ def archive_day(request: Request, day: str):
     return edition_page(request, day)
 
 
+@app.get("/archive/{day}/sections", response_class=HTMLResponse)
+def archive_section(request: Request, day: str, section: str):
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(404, "Edition not found")
+    return edition_page(request, day, section)
+
+
 @app.get("/admin", response_class=HTMLResponse)
 def admin(request: Request):
     with db.connect() as conn:
         feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
     return render(request, "admin.html", feeds=feeds, status=services.status,
                   key_from_env=bool(os.environ.get("GEMINI_API_KEY")), discovered=None)
+
+
+@app.post("/admin/locations/search", response_class=HTMLResponse)
+async def search_locations(request: Request):
+    form = await request.form()
+    query = str(form.get("query", "")).strip()
+    if not 2 <= len(query) <= 100:
+        return redirect("Enter a location name between 2 and 100 characters.", True)
+    try:
+        matches = await run_in_threadpool(weather.search_locations, query)
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        log.exception("Location lookup failed")
+        return redirect("Location lookup is unavailable. Please try again later.", True)
+    with db.connect() as conn:
+        feeds = conn.execute("SELECT * FROM feeds ORDER BY id").fetchall()
+    return render(request, "admin.html", feeds=feeds, status=services.status, discovered=None,
+                  key_from_env=bool(os.environ.get("GEMINI_API_KEY")), location_matches=matches)
+
+
+@app.post("/admin/locations")
+async def add_location(request: Request):
+    form = await request.form()
+    name = str(form.get("name", "")).strip()
+    try:
+        latitude, longitude = float(str(form.get("latitude", ""))), float(str(form.get("longitude", "")))
+        if (not name or len(name) > 250 or not math.isfinite(latitude) or not math.isfinite(longitude)
+                or not -90 <= latitude <= 90 or not -180 <= longitude <= 180):
+            raise ValueError()
+    except ValueError:
+        return redirect("Select a valid location from the search results.", True)
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] >= 10:
+            return redirect("You can save up to 10 locations. Remove one before adding another.", True)
+        if conn.execute("SELECT 1 FROM locations WHERE latitude = ? AND longitude = ?", (latitude, longitude)).fetchone():
+            return redirect("That location is already saved.", True)
+        conn.execute("INSERT INTO locations (name, latitude, longitude) VALUES (?, ?, ?)", (name, latitude, longitude))
+    return redirect("Location added. Generate an edition to include its weather and local relevance.")
+
+
+@app.post("/admin/locations/{location_id}/delete")
+def delete_location(location_id: int):
+    with db.connect() as conn:
+        conn.execute("DELETE FROM locations WHERE id = ?", (location_id,))
+    return redirect("Location removed. Archived weather is unchanged.")
 
 
 @app.post("/admin/discover")
@@ -225,7 +347,7 @@ async def exploration_feedback(request: Request, article_id: int):
                 message = "Thanks! The topic was added to your interests."
             else:
                 message = "Thanks! We will avoid this topic in future explorations."
-    return redirect(message, path="/archive/" + article["date"])
+    return redirect(message, path="/archive/" + article["date"] if form.get("return_to_edition") == "1" else "/admin")
 
 
 @app.post("/admin/exploration/{article_id}/follow")
@@ -244,7 +366,7 @@ def follow_exploration_feed(article_id: int):
             conn.execute("INSERT INTO feeds (name, url, kind, enabled) VALUES (?, ?, 'feed', 1)",
                          (article["feed_name"], article["feed_url"]))
             message = "Topic feed added to your sources."
-    return redirect(message, path="/archive/" + article["date"])
+    return redirect(message)
 
 
 @app.post("/admin/feeds")

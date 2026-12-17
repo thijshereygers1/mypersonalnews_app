@@ -1,30 +1,96 @@
 {% extends "base.html" %}
-{% block content %}
-{% if edition %}
-<p class="eyebrow">{{ edition.date }} · Daily edition</p>
-<h1>{{ edition.title }}</h1>
-<p class="intro">{{ edition.intro }}</p>
-{% for category, stories in articles|groupby('category') %}
-<section><h2>{{ category }}</h2><div class="cards">
-{% for story in stories %}
-<article class="card"><h3>{{ story.title }}</h3><p>{{ story.summary }}</p><p><strong>Why it matters:</strong> {{ story.why_it_matters }}</p><a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer">Read at {{ story.source_name }} ↗</a></article>
-{% endfor %}</div></section>
-{% endfor %}
-{% if exploration %}
-<section><h2>Explore something new</h2><p>These articles explore topics outside your saved interests. Feedback and following a topic feed update the shared profile and require admin sign-in.</p><div class="cards">
-{% for story in exploration %}
-<article class="card"><p class="eyebrow">{{ story.topic }}</p><h3>{{ story.title }}</h3><p>{{ story.summary }}</p><p><strong>Why it matters:</strong> {{ story.why_it_matters }}</p>
-<a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer">Read article ↗</a>
+{% block body_class %}newspaper-page{% endblock %}
+{% macro article(story, prefix) %}
+<article class="news-story" data-story="{{ prefix }}{{ story.id }}">
+{% if story.image_url %}
+<figure><img src="{{ story.image_url }}" alt="" loading="lazy" referrerpolicy="no-referrer"><figcaption>Image via {{ story.source_name if prefix == "a" else "Google News" }}</figcaption></figure>
+{% endif %}
+<h3 data-field="title">{{ story.title }}</h3>
+<p data-field="summary">{{ story.summary }}</p>
+<p class="impact"><strong>Why it matters:</strong> <span data-field="why_it_matters">{{ story.why_it_matters }}</span></p>
+<div class="story-actions">
+<button type="button" class="expand secondary" aria-expanded="false" aria-controls="expanded-{{ prefix }}{{ story.id }}">Expand</button>
+<a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer">Read source: {{ story.source_name if prefix == "a" else "Google News" }} ↗</a>
+</div>
+<div id="expanded-{{ prefix }}{{ story.id }}" class="expanded" hidden>
+<p class="expansion-note">AI-generated explanation based on supplied source material, not the publisher's full article. Verify details at the source.</p>
+<div class="expanded-text"></div>
+</div>
+<p class="story-status" role="status"></p>
+{% if prefix == "x" %}
 {% if story.interested is none %}
-<p>Was this article interesting?</p>
-<form method="post" action="/admin/exploration/{{ story.id }}/feedback" class="actions">
-<button name="vote" value="interested">Interesting</button><button name="vote" value="not_interested" class="secondary">Not interesting</button>
+<form method="post" action="/admin/exploration/{{ story.id }}/feedback" class="discovery-vote">
+<input type="hidden" name="return_to_edition" value="1">
+<span>Was this article interesting? <small>Admin sign-in required.</small></span>
+<div class="story-actions"><button name="vote" value="interested">Interesting</button><button name="vote" value="not_interested">Not interesting</button></div>
 </form>
-{% elif story.interested %}<p>Feedback: interesting</p>{% else %}<p>Feedback: not interesting</p>{% endif %}
-{% if story.followed %}<p>Topic feed already added</p>{% else %}
-<form method="post" action="/admin/exploration/{{ story.id }}/follow"><button class="secondary">Follow this topic feed</button></form>{% endif %}
+{% elif story.interested %}<p class="discovery-feedback">Feedback: interesting</p>{% else %}<p class="discovery-feedback">Feedback: not interesting</p>{% endif %}
+{% endif %}
 </article>
-{% endfor %}</div></section>
+{% endmacro %}
+{% block content %}
+<div class="newspaper" {% if edition %}data-edition="{{ edition.id }}" data-version="{{ edition.created_at }}"{% endif %}>
+{% if edition %}
+<div class="edition-tools">
+<span>{{ edition.date }} · Daily edition</span>
+<label for="reader-language">Article language
+<select id="reader-language"><option value="original">Original</option>{% for code, name in languages.items() %}<option value="{{ code }}">{{ name }}</option>{% endfor %}</select>
+</label>
+</div>
+<div class="masthead"><p class="eyebrow">Independent sources · One daily read</p><h1>{{ edition.title }}</h1></div>
+<nav class="section-nav" aria-label="Newspaper sections">
+{% set front_url = '/archive/' ~ edition.date if archive_view else '/' %}
+{% set section_url = '/archive/' ~ edition.date ~ '/sections' if archive_view else '/sections' %}
+<a href="{{ front_url }}" {% if not section %}aria-current="page"{% endif %}>Front page</a>
+{% for category in sections %}<a href="{{ section_url }}?section={{ category|urlencode }}" {% if section == category %}aria-current="page"{% endif %}>{{ category }}</a>{% endfor %}
+<a href="{{ front_url }}#section-explore">Explore</a>
+{% if forecasts %}<a href="{{ front_url }}#section-weather">Weather</a>{% endif %}
+</nav>
+<p id="reader-status" role="status"></p>
+<p class="translation-note">Translation and expansion use AI and may contain errors. New requests are shared and cached for this edition.</p>
+<noscript><p>Enable JavaScript to translate or expand articles. The published edition and source links remain available below.</p></noscript>
+<div id="edition-copy">
+{% if section %}
+<section class="news-section"><h2>{{ section }}</h2>
+{% if sections[section] %}<div class="news-columns">{% for story in sections[section] %}{{ article(story, "a") }}{% endfor %}</div>
+{% else %}<p class="empty-section">No stories in this section in this edition.</p>{% endif %}
+</section>
+{% else %}
+<p class="intro" data-intro>{{ edition.intro }}</p>
+<section class="news-section front-page"><h2>Today’s top stories</h2>
+{% if not ranking_available and front_stories %}<p class="empty-section">Front-page ranking unavailable; showing stories in publication order.</p>{% endif %}
+{% if front_stories %}<div class="news-columns">{% for story in front_stories %}{{ article(story, "a") }}{% endfor %}</div>
+{% else %}<p class="empty-section">No stories in this edition.</p>{% endif %}
+</section>
+<section class="news-section" id="section-explore"><h2>Explore something new</h2>
+{% if exploration %}
+<div class="news-columns">
+{% for story in exploration %}{{ article(story, "x") }}{% endfor %}
+</div>
+{% else %}<p class="empty-section">No discovery articles in this edition.</p>{% endif %}
+</section>
+{% endif %}
+</div>
+{% if forecasts and not section %}
+<section class="weather-section" id="section-weather"><h2>The weather</h2><p>Forecast issued with the {{ edition.date }} edition. Temperatures in °C; dates and forecasts use each location's local time.</p>
+{% for forecast in forecasts %}
+<div class="weather-location"><h3>{{ forecast.name }}</h3>
+{% if forecast.error %}<p role="status">{{ forecast.error }}</p>{% else %}
+<p class="weather-today"><strong>Today · {{ forecast.days[0].date }}</strong> · <span class="weather-icon" aria-hidden="true">{{ weather_icon(forecast.days[0].condition) }}</span> {{ forecast.days[0].condition }} · {{ forecast.days[0].low }}–{{ forecast.days[0].high }} °C</p>
+<h4>Hourly forecast · {{ forecast.days[0].date }}</h4>
+{% if forecast.hours %}
+<div class="forecast-hours" role="region" aria-label="Hourly forecast for {{ forecast.name }} on {{ forecast.days[0].date }}" tabindex="0">
+{% for hour in forecast.hours %}<div class="forecast-hour"><strong>{{ hour.time }}</strong><span class="weather-icon" aria-hidden="true">{{ weather_icon(hour.condition) }}</span><span>{{ hour.condition }}</span><span>{% if hour.temperature is not none %}{{ hour.temperature }} °C{% else %}Temperature unavailable{% endif %}</span><small>{% if hour.rain is not none %}Rain {{ hour.rain }}%{% else %}Rain chance unavailable{% endif %}</small></div>{% endfor %}
+</div>
+{% else %}<p class="empty-section">Hourly forecast unavailable for this edition.</p>{% endif %}
+<h4>Seven-day forecast</h4>
+<div class="forecast-week" aria-label="Seven-day forecast for {{ forecast.name }}">
+{% for day in forecast.days %}<div class="forecast-day"><strong>{{ day.date[5:] }}</strong><span class="weather-icon" aria-hidden="true">{{ weather_icon(day.condition) }}</span><span>{{ day.condition }}</span><span>{{ day.low }}–{{ day.high }} °C</span><small>{% if day.rain is not none %}Rain {{ day.rain }}%{% else %}Rain chance unavailable{% endif %}</small></div>{% endfor %}
+</div><small>{{ forecast.timezone }}</small>
+{% endif %}</div>
+{% endfor %}
+<p class="weather-credit">Weather data: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a></p>
+</section>
 {% endif %}
 <nav class="date-nav" aria-label="Edition navigation">
 {% set i = dates.index(edition.date) %}
@@ -33,6 +99,10 @@
 {% if i > 0 %}<a href="/archive/{{ dates[i - 1] }}">Newer edition →</a>{% endif %}
 </nav>
 {% else %}
-<h1>Welcome to your daily briefing.</h1><p class="intro">No edition yet. Add a few feeds and generate your first newsletter in the <a href="/admin">admin portal</a>.</p>
+<div class="masthead"><h1>Your daily newspaper</h1></div><p class="intro">No edition yet. Add a few feeds and generate your first newsletter in the <a href="/admin">admin portal</a>.</p>
+<nav class="section-nav" aria-label="Newspaper sections">{% for category in sections %}<a href="/sections?section={{ category|urlencode }}">{{ category }}</a>{% endfor %}</nav>
+{% if section %}<section class="news-section"><h2>{{ section }}</h2><p class="empty-section">No stories yet. Add relevant sources and generate an edition.</p></section>{% endif %}
 {% endif %}
+</div>
+<script src="/static/reader.js" defer></script>
 {% endblock %}

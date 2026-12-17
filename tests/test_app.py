@@ -1,16 +1,17 @@
 import os
+import json
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 from google.genai import errors
 import requests
 
-from app import db, services
+from app import db, reader, services, weather
 from app.main import app
 
 
@@ -27,6 +28,7 @@ class NewsletterTests(unittest.TestCase):
             conn.execute("UPDATE settings SET value = '0' WHERE key = 'exploration_enabled'")
         self.auth = ("admin", "test-password")
         self.origin = {"Origin": "http://testserver"}
+        reader.last_request = 0.0
 
     def tearDown(self):
         self.client.__exit__(None, None, None)
@@ -61,7 +63,9 @@ class NewsletterTests(unittest.TestCase):
                 row = conn.execute("SELECT name, kind FROM feeds").fetchone()
                 self.assertEqual((row["name"], row["kind"]), ("Existing", "feed"))
                 self.assertEqual(conn.execute("SELECT title FROM articles").fetchone()[0], "Old story")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
+                self.assertEqual(conn.execute("SELECT image_url, source_description FROM articles").fetchone()[:], ("", ""))
+                self.assertIsNone(conn.execute("SELECT front_rank FROM articles").fetchone()[0])
         finally:
             db.DB_PATH = original_path
 
@@ -266,8 +270,10 @@ class NewsletterTests(unittest.TestCase):
         self.assertNotIn("Exploration failed", result)
         self.assertEqual(fetch.call_count, 2)
         self.assertTrue(fetch.call_args_list[1].args[0].startswith("https://news.google.com/rss/search?"))
-        self.assertIn("Urban gardening", self.client.get("/").text)
+        self.assertNotIn("Urban gardening", self.client.get("/").text)
         self.assertIn("City gardening", self.client.get("/").text)
+        self.assertIn("Explore something new", self.client.get("/").text)
+        self.assertIn('value="not_interested"', self.client.get("/").text)
         self.assertNotIn("Invalid", self.client.get("/").text)
         self.assertEqual(self.client.post("/admin/exploration/1/feedback", data={"vote": "interested"}, headers=self.origin).status_code, 401)
         self.assertEqual(self.client.post("/admin/exploration/1/feedback", data={"vote": "interested"}, auth=self.auth).status_code, 403)
@@ -279,6 +285,7 @@ class NewsletterTests(unittest.TestCase):
         self.assertEqual(self.post("/admin/exploration/1/feedback", {"vote": "interested"}).status_code, 303)
         self.assertEqual(db.settings()["interests"], "Science, Urban gardening")
         self.assertIn("Feedback: interesting", self.client.get("/").text)
+        self.assertIn("Feedback: interesting", self.client.get("/admin", auth=self.auth).text)
         self.assertEqual(self.post("/admin/exploration/1/follow", {}).status_code, 303)
         self.assertEqual(self.post("/admin/exploration/1/follow", {}).status_code, 303)
         with db.connect() as conn:
@@ -286,7 +293,8 @@ class NewsletterTests(unittest.TestCase):
             self.assertEqual(len(followed), 1)
             self.assertEqual(followed[0]["kind"], "feed")
             self.assertEqual(followed[0]["enabled"], 1)
-        self.assertIn("Topic feed already added", self.client.get("/").text)
+        self.assertNotIn("Follow this topic feed", self.client.get("/").text)
+        self.assertIn("Topic feed already added", self.client.get("/admin", auth=self.auth).text)
 
     def test_negative_feedback_survives_edition_replacement(self):
         with db.connect() as conn:
@@ -333,6 +341,348 @@ class NewsletterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "No usable articles"):
                 services.explore_articles(client.return_value, db.settings(), set())
         self.assertEqual(fetch.call_count, 3)
+
+    def insert_reader_edition(self):
+        with db.connect() as conn:
+            edition_id = conn.execute(
+                "INSERT INTO editions (date, title, intro) VALUES ('2026-01-01', 'The Daily', 'An introduction')"
+            ).lastrowid
+            conn.execute(
+                """INSERT INTO articles
+                   (edition_id, category, title, summary, why_it_matters, source_name, source_url, source_description)
+                   VALUES (?, 'Science', 'Discovery', 'A finding', 'Its impact', 'News', 'https://example.com/a',
+                   'Scientists report a finding in an initial study.')""", (edition_id,))
+        return edition_id
+
+    def test_locations_search_add_remove_and_validation(self):
+        places = [{"name": "Antwerp, Belgium", "latitude": 51.22, "longitude": 4.4}]
+        with patch("app.weather.search_locations", return_value=places):
+            page = self.post("/admin/locations/search", {"query": "Antwerp"})
+        self.assertIn("Antwerp, Belgium", page.text)
+        self.assertEqual(self.post("/admin/locations", places[0]).status_code, 303)
+        self.post("/admin/locations", {"name": "Brussels", "latitude": 50.85, "longitude": 4.35})
+        duplicate = self.post("/admin/locations", places[0])
+        self.assertIn("already", duplicate.headers["location"])
+        for latitude in ("nan", "inf", "91", "bad"):
+            result = self.post("/admin/locations", {"name": "Invalid", "latitude": latitude, "longitude": 4})
+            self.assertIn("error=", result.headers["location"])
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 2)
+        self.assertEqual(self.client.post("/admin/locations/1/delete", headers=self.origin).status_code, 401)
+        self.post("/admin/locations/1/delete", {})
+        self.assertNotIn("Antwerp, Belgium", self.client.get("/admin", auth=self.auth).text)
+        with patch("app.weather.search_locations", side_effect=requests.Timeout()):
+            result = self.post("/admin/locations/search", {"query": "Antwerp"})
+        self.assertIn("error=", result.headers["location"])
+        for index in range(9):
+            self.post("/admin/locations", {"name": f"Place {index}", "latitude": index, "longitude": 5})
+        result = self.post("/admin/locations", {"name": "Too many", "latitude": 20, "longitude": 5})
+        self.assertIn("error=", result.headers["location"])
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 10)
+
+    def test_weather_seven_day_shape_and_missing_data(self):
+        daily = {"time": [f"2026-01-0{i}" for i in range(1, 8)], "weather_code": [0] * 7,
+                 "temperature_2m_max": [12.4] * 7, "temperature_2m_min": [3.2] * 7,
+                 "precipitation_probability_max": [20] * 7}
+        hourly = {"time": [f"2026-01-01T{i:02}:00" for i in range(24)] + ["2026-01-02T00:00"],
+                  "weather_code": [0] * 25, "temperature_2m": [6.4] * 25,
+                  "precipitation_probability": [30] * 25}
+        response = SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"daily": daily, "hourly": hourly, "timezone": "Europe/Brussels"})
+        with patch("app.weather.requests.get", return_value=response) as get:
+            forecast = weather.fetch_forecast({"latitude": 51, "longitude": 4})
+            self.assertEqual(len(forecast["days"]), 7)
+            self.assertEqual(forecast["days"][0], {"date": "2026-01-01", "condition": "Clear sky",
+                                                 "high": 12, "low": 3, "rain": 20})
+            self.assertEqual(len(forecast["hours"]), 24)
+            self.assertEqual(forecast["hours"][0],
+                             {"time": "00:00", "condition": "Clear sky", "temperature": 6, "rain": 30})
+            self.assertEqual(forecast["hours"][-1]["time"], "23:00")
+            self.assertIn("temperature_2m", get.call_args.kwargs["params"]["hourly"])
+            self.assertEqual(get.call_args.kwargs["params"]["timezone"], "auto")
+            daily["temperature_2m_max"][0] = None
+            with self.assertRaisesRegex(ValueError, "missing temperatures"):
+                weather.fetch_forecast({"latitude": 51, "longitude": 4})
+
+    def test_hourly_forecast_partial_or_invalid_data_preserves_week(self):
+        daily = {"time": [f"2026-01-0{i}" for i in range(1, 8)], "weather_code": [0] * 7,
+                 "temperature_2m_max": [12] * 7, "temperature_2m_min": [3] * 7,
+                 "precipitation_probability_max": [20] * 7}
+        hourly = {"time": [f"2026-01-01T{i:02}:00" for i in range(24)],
+                  "weather_code": [0] * 24, "temperature_2m": [6] * 24,
+                  "precipitation_probability": [30] * 24}
+        response = SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"daily": daily, "hourly": hourly, "timezone": "UTC"})
+        with patch("app.weather.requests.get", return_value=response):
+            hourly["temperature_2m"][0] = None
+            hourly["precipitation_probability"][0] = None
+            forecast = weather.fetch_forecast({"latitude": 51, "longitude": 4})
+            self.assertIsNone(forecast["hours"][0]["temperature"])
+            self.assertIsNone(forecast["hours"][0]["rain"])
+            hourly["time"] = hourly["time"][:10]
+            forecast = weather.fetch_forecast({"latitude": 51, "longitude": 4})
+            self.assertEqual(forecast["hours"], [])
+            self.assertEqual(len(forecast["days"]), 7)
+            hourly["time"] = [f"2026-01-01T{i:02}:00" for i in range(24)]
+            hourly["precipitation_probability"][1] = 120
+            self.assertEqual(weather.fetch_forecast({"latitude": 51, "longitude": 4})["hours"], [])
+
+    def test_hourly_forecast_accepts_daylight_saving_days(self):
+        def samples(times):
+            return {"time": [f"2026-03-29T{hour:02}:00" for hour in times],
+                    "weather_code": [0] * len(times), "temperature_2m": [6] * len(times),
+                    "precipitation_probability": [0] * len(times)}
+        self.assertEqual(len(weather.hourly_forecast(samples([i for i in range(24) if i != 2]), "2026-03-29")), 23)
+        self.assertEqual(len(weather.hourly_forecast(samples([0, 1, 2, 2] + list(range(3, 24))), "2026-03-29")), 25)
+        with self.assertRaisesRegex(ValueError, "unordered"):
+            weather.hourly_forecast(samples([0, 2, 1] + list(range(3, 24))), "2026-03-29")
+
+    def test_hourly_snapshot_rendering_and_legacy_archive(self):
+        edition_id = self.insert_reader_edition()
+        days = [{"date": f"2026-01-0{i}", "condition": "Rain", "high": 10, "low": 3, "rain": 20}
+                for i in range(1, 8)]
+        hours = [{"time": f"{i:02}:00", "condition": "Rain", "temperature": i if i != 0 else None,
+                  "rain": 30 if i != 0 else None} for i in range(24)]
+        with db.connect() as conn:
+            conn.execute("INSERT INTO edition_weather VALUES (?, 1, 'Town', ?)",
+                         (edition_id, json.dumps({"timezone": "Europe/Brussels", "days": days, "hours": hours})))
+            conn.execute("INSERT INTO edition_weather VALUES (?, 2, 'Legacy', ?)",
+                         (edition_id, json.dumps({"timezone": "UTC", "days": days})))
+        with patch("app.weather.requests.get", side_effect=AssertionError("Archives must not refresh")):
+            page = self.client.get("/archive/2026-01-01").text
+        self.assertEqual(page.count('class="forecast-hour"'), 24)
+        self.assertEqual(page.count('class="forecast-day"'), 14)
+        self.assertIn("Hourly forecast · 2026-01-01", page)
+        self.assertIn("23:00", page)
+        self.assertIn("Temperature unavailable", page)
+        self.assertIn("Rain chance unavailable", page)
+        self.assertIn("Hourly forecast unavailable for this edition.", page)
+        self.assertIn("Europe/Brussels", page)
+
+    def test_front_page_sections_preserve_existing_stories_and_empty_sections(self):
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            for category, title in (("Business", "Market report"), ("sport", "Match report"),
+                                    ("local news", "City report"), ("Politics", "Council report")):
+                conn.execute(
+                    """INSERT INTO articles (edition_id, category, title, summary, why_it_matters, source_name, source_url)
+                       VALUES (?, ?, ?, 'Summary', 'Impact', 'News', 'https://example.com/a')""",
+                    (edition_id, category, title))
+        page = self.client.get("/archive/2026-01-01").text
+        self.assertEqual(page.count('data-story="a'), 3)
+        self.assertIn("Front-page ranking unavailable", page)
+        for heading, title in (("Local News", "City report"), ("Sports", "Match report"),
+                               ("Politics", "Council report"), ("Finance", "Market report"),
+                               ("Science", "Discovery")):
+            self.assertIn(f">{heading}</a>", page)
+            section = self.client.get("/archive/2026-01-01/sections", params={"section": heading})
+            self.assertEqual(section.status_code, 200)
+            self.assertIn(f">{heading}</h2>", section.text)
+            self.assertIn(title, section.text)
+            self.assertIn('href="/archive/2026-01-01"', section.text)
+        self.assertIn('href="/archive/2026-01-01/sections?section=Local%20News"', page)
+        self.assertEqual(self.client.get("/sections?section=Unknown").status_code, 404)
+        with db.connect() as conn:
+            conn.execute("DELETE FROM articles WHERE category = 'sport'")
+        self.assertIn("No stories in this section in this edition.", self.client.get("/sections?section=Sports").text)
+
+    def test_front_page_ranking_and_invalid_fallback(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        feed = [{"title": f"Source {i}", "url": f"https://example.com/{i}", "description": ""} for i in range(5)]
+        stories = [{"source_index": i, "category": "News", "title": f"Story {i}", "summary": "Summary",
+                    "why_it_matters": "Impact"} for i in range(5)]
+        response = {"intro": "Intro", "stories": stories, "front_page": [4, 1, 3]}
+        with patch("app.services.fetch_source", return_value=feed), patch("app.services.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = json.dumps(response)
+            self.assertNotIn("ranking unavailable", services.generate())
+            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            self.assertIn("distinct news topics", prompt)
+            page = self.client.get("/").text
+            self.assertLess(page.index("Story 4"), page.index("Story 1"))
+            self.assertLess(page.index("Story 1"), page.index("Story 3"))
+            self.assertNotIn("Story 0", page)
+            self.assertNotIn("Story 2", page)
+            self.assertNotIn("ranking unavailable", page)
+            with db.connect() as conn:
+                date = conn.execute("SELECT date FROM editions").fetchone()[0]
+            archive = self.client.get(f"/archive/{date}").text
+            self.assertLess(archive.index("Story 4"), archive.index("Story 1"))
+            self.assertNotIn("Story 2", archive)
+            section = self.client.get("/sections?section=News").text
+            self.assertIn("Story 0", section)
+            self.assertIn("Story 2", section)
+            response["front_page"] = [4, 4, 99]
+            client.return_value.models.generate_content.return_value.text = json.dumps(response)
+            self.assertIn("ranking unavailable", services.generate())
+            page = self.client.get("/").text
+            self.assertIn("Front-page ranking unavailable", page)
+            self.assertIn("Story 0", page)
+            self.assertNotIn("Story 4", page)
+            response["front_page"] = [4, 1]
+            client.return_value.models.generate_content.return_value.text = json.dumps(response)
+            self.assertIn("ranking unavailable", services.generate())
+            response["stories"] = stories[:2]
+            response["front_page"] = [1, 0]
+            client.return_value.models.generate_content.return_value.text = json.dumps(response)
+            self.assertNotIn("ranking unavailable", services.generate())
+            self.assertEqual(self.client.get("/").text.count('data-story="a'), 2)
+
+    def test_reader_vote_redirects_to_original_edition(self):
+        edition_id = self.insert_reader_edition()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO exploration_articles
+                (edition_id, topic, title, summary, why_it_matters, source_url, feed_name, feed_url)
+                VALUES (?, 'Forests', 'Trees', 'Summary', 'Impact', 'https://example.com/explore',
+                        'Google News: Forests', 'https://news.google.com/rss/search?q=forests')""", (edition_id,))
+        page = self.client.get("/archive/2026-01-01").text
+        self.assertIn('action="/admin/exploration/1/feedback"', page)
+        self.assertIn("Admin sign-in required.", page)
+        self.assertNotIn("Forests", page)
+        response = self.post("/admin/exploration/1/feedback", {"vote": "interested", "return_to_edition": "1"})
+        self.assertTrue(response.headers["location"].startswith("/archive/2026-01-01?"))
+        self.assertIn("Feedback: interesting", self.client.get(response.headers["location"]).text)
+        self.assertIn("Forests", db.settings()["interests"])
+        self.post("/admin/exploration/1/feedback", {"vote": "not_interested", "return_to_edition": "1"})
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT interested FROM exploration_feedback").fetchone()[0], 1)
+
+    def test_weather_icons_for_saved_forecasts_and_unknown_conditions(self):
+        edition_id = self.insert_reader_edition()
+        days = [{"date": f"2026-01-0{i}", "condition": condition, "high": 10, "low": 3, "rain": 20}
+                for i, condition in enumerate(("Clear sky", "Partly cloudy", "Overcast", "Rain",
+                                               "Snow", "Thunderstorms", "Unknown"), 1)]
+        with db.connect() as conn:
+            conn.execute("INSERT INTO edition_weather VALUES (?, 1, 'Town', ?)",
+                         (edition_id, json.dumps({"timezone": "UTC", "days": days})))
+        page = self.client.get("/archive/2026-01-01").text
+        for icon in ("☀️", "🌤️", "☁️", "🌧️", "🌨️", "⛈️", "🌡️"):
+            self.assertIn(icon, page)
+        self.assertEqual(page.count('class="weather-icon" aria-hidden="true"'), 8)
+        self.assertIn("Unknown", page)
+
+    def test_generation_preserves_weather_snapshots_and_images(self):
+        self.post("/admin/feeds", {"name": "News", "url": "https://example.com/rss", "enabled": "on"})
+        self.post("/admin/locations", {"name": "Antwerp", "latitude": 51, "longitude": 4})
+        self.post("/admin/locations", {"name": "Brussels", "latitude": 50, "longitude": 4})
+        self.post("/admin/locations", {"name": "Antwerp", "latitude": 52, "longitude": 4})
+        feed = [{"title": "Original", "url": "https://example.com/a", "description": "Original details",
+                 "image_url": "https://example.com/photo.jpg"}]
+        result = '{"intro":"Welcome","stories":[{"source_index":0,"category":"Science","title":"Discovery","summary":"Summary","why_it_matters":"Impact"}]}'
+        forecast = {"timezone": "Europe/Brussels", "days": [
+            {"date": f"2026-01-0{i}", "condition": "Rain", "high": 10, "low": 3, "rain": 20}
+            for i in range(1, 8)]}
+        with patch("app.services.fetch_source", return_value=feed), patch("app.services.genai.Client") as client, \
+                patch("app.weather.fetch_forecast", side_effect=[forecast, requests.Timeout(), forecast]):
+            client.return_value.models.generate_content.return_value.text = result
+            self.assertIn("Weather unavailable for: Brussels", services.generate())
+            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            self.assertIn("Antwerp", prompt)
+            self.assertIn("Brussels", prompt)
+        page = self.client.get("/")
+        self.assertIn("https://example.com/photo.jpg", page.text)
+        self.assertIn("Weather unavailable for this edition.", page.text)
+        self.assertEqual(page.text.count('class="forecast-day"'), 14)
+        self.assertIn("Expand", page.text)
+        self.assertNotIn("Topics and interests", page.text)
+        self.post("/admin/locations/1/delete", {})
+        with patch("app.weather.fetch_forecast", side_effect=AssertionError("Reader must not refresh old weather")):
+            self.assertIn("Antwerp", self.client.get("/").text)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT source_description FROM articles").fetchone()[0], "Original details")
+            conn.execute("DELETE FROM editions")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM edition_weather").fetchone()[0], 0)
+
+    def test_feed_images_reject_unsafe_urls_and_find_media(self):
+        self.assertEqual(services.source_image({"media_thumbnail": [{"url": "/photo.jpg"}]}, "https://example.com/rss"),
+                         "https://example.com/photo.jpg")
+        self.assertEqual(services.source_image({"summary": '<img src="javascript:alert(1)">'}, "https://example.com"), "")
+        self.assertEqual(services.source_image({"summary": '<img src="https://example.com/photo.jpg">'},
+                                              "https://example.com"), "https://example.com/photo.jpg")
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([
+            b'<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>News</title>'
+            b'<item><title>A report</title><link>https://example.com/story</link>'
+            b'<description>Source detail</description><media:thumbnail url="https://example.com/photo.jpg"/>'
+            b'</item></channel></rss>'
+        ])
+        with patch("app.services.requests.get", return_value=response):
+            items = services.fetch_feed("https://example.com/rss", 5)
+        self.assertEqual(items[0]["image_url"], "https://example.com/photo.jpg")
+        self.assertEqual(items[0]["description"], "Source detail")
+
+    def test_translation_is_cached_and_restores_original_data(self):
+        edition_id = self.insert_reader_edition()
+        translated = {"intro": "Introductie", "stories": [
+            {"key": "a1", "title": "Ontdekking", "summary": "Een bevinding", "why_it_matters": "De impact"}]}
+        url = f"/reader/{edition_id}/translate/nl"
+        self.assertEqual(self.client.post(url).status_code, 403)
+        with patch("app.reader.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = json.dumps(translated)
+            response = self.client.post(url, headers=self.origin)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), translated)
+            self.assertEqual(self.client.post(url, headers=self.origin).json(), translated)
+            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+        self.assertIn("Discovery", self.client.get("/archive/2026-01-01").text)
+        self.assertEqual(self.client.post(f"/reader/{edition_id}/translate/invalid", headers=self.origin).status_code, 400)
+        with db.connect() as conn:
+            conn.execute("UPDATE editions SET created_at = 'new-version' WHERE id = ?", (edition_id,))
+        self.assertEqual(self.client.post(url + "?version=old-version", headers=self.origin).status_code, 400)
+
+    def test_expand_uses_source_material_caches_and_supports_language(self):
+        edition_id = self.insert_reader_edition()
+        url = f"/reader/{edition_id}/expand/a1?language=nl"
+        with patch("app.reader.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = '{"text":"Een langere uitleg."}'
+            response = self.client.post(url, headers=self.origin)
+            self.assertEqual(response.json(), {"text": "Een langere uitleg."})
+            prompt = client.return_value.models.generate_content.call_args.kwargs["contents"]
+            self.assertIn("Scientists report", prompt)
+            self.assertIn("language code nl", prompt)
+            self.assertEqual(self.client.post(url, headers=self.origin).status_code, 200)
+            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
+        with db.connect() as conn:
+            conn.execute("DELETE FROM editions")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM reader_content").fetchone()[0], 0)
+        self.assertEqual(self.client.post(url, headers=self.origin).status_code, 400)
+
+    def test_incomplete_translation_and_regeneration_do_not_cache(self):
+        edition_id = self.insert_reader_edition()
+        url = f"/reader/{edition_id}/translate/nl"
+        with patch("app.reader.genai.Client") as client:
+            client.return_value.models.generate_content.return_value.text = '{"intro":"Intro","stories":[]}'
+            response = self.client.post(url, headers=self.origin)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("incomplete", response.text)
+        reader.last_request = 0
+
+        def regenerate(**kwargs):
+            with db.connect() as conn:
+                conn.execute("UPDATE articles SET summary = 'New facts' WHERE edition_id = ?", (edition_id,))
+            return SimpleNamespace(text='{"text":"An explanation of the old story"}')
+
+        with patch("app.reader.genai.Client") as client:
+            client.return_value.models.generate_content.side_effect = regenerate
+            response = self.client.post(f"/reader/{edition_id}/expand/a1", headers=self.origin)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("changed", response.text)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM reader_content").fetchone()[0], 0)
+
+    def test_reader_provider_failure_is_visible_and_throttled(self):
+        edition_id = self.insert_reader_edition()
+        with patch("app.reader.genai.Client") as client:
+            client.return_value.models.generate_content.side_effect = errors.ServerError(503, {"error": {"message": "busy"}})
+            response = self.client.post(f"/reader/{edition_id}/expand/a1", headers=self.origin)
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("temporarily unavailable", response.text)
+            self.assertFalse(reader.content_lock.locked())
+            response = self.client.post(f"/reader/{edition_id}/expand/a1", headers=self.origin)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("five seconds", response.text)
+            self.assertEqual(client.return_value.models.generate_content.call_count, 1)
 
 
 if __name__ == "__main__":

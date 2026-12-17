@@ -519,6 +519,39 @@ async def generate_section_form(request: Request):
     return generate_section_now(str(form.get("section", "")))
 
 
+@app.post("/admin/sections/add")
+async def add_section(request: Request):
+    form = await request.form()
+    raw_section = str(form.get("section", "")).strip()
+    if not raw_section or len(raw_section) > 100 or any(ord(char) < 32 for char in raw_section):
+        return redirect("Enter a section name of 1 to 100 printable characters.", True)
+    section = services.canonical_section(raw_section)
+    if section.casefold() in {name.casefold() for name in services.available_sections()}:
+        return redirect("That section already exists.", True)
+    with db.connect() as conn:
+        conn.execute("""INSERT INTO section_schedules (section, schedule, enabled, active)
+                        VALUES (?, '08:00', 0, 1)
+                        ON CONFLICT(section) DO UPDATE SET enabled = 0, active = 1""", (section,))
+    return redirect(f"{section} section added.")
+
+
+@app.post("/admin/sections/remove")
+async def remove_section(request: Request):
+    form = await request.form()
+    raw_section = str(form.get("section", "")).strip()
+    section = services.canonical_section(raw_section)
+    available = {name.casefold(): name for name in services.available_sections()}
+    section = available.get(section.casefold())
+    if not raw_section or section is None:
+        raise HTTPException(404, "Unknown section.")
+    with db.connect() as conn:
+        conn.execute("""INSERT INTO section_schedules (section, schedule, enabled, active)
+                        VALUES (?, '08:00', 0, 0)
+                        ON CONFLICT(section) DO UPDATE SET enabled = 0, active = 0""", (section,))
+    schedule_job()
+    return redirect(f"{section} section removed.")
+
+
 @app.post("/admin/jobs/{job_id}/cancel")
 def cancel_generation(job_id: int):
     with db.connect() as conn:
@@ -544,7 +577,10 @@ async def save_section_schedule(request: Request, section: str):
     except ValueError:
         return redirect("Enter a valid UTC time.", True)
     with db.connect() as conn:
-        conn.execute("INSERT OR REPLACE INTO section_schedules VALUES (?, ?, ?)",
+        conn.execute("""INSERT INTO section_schedules (section, schedule, enabled, active)
+                        VALUES (?, ?, ?, 1)
+                        ON CONFLICT(section) DO UPDATE SET schedule = excluded.schedule,
+                        enabled = excluded.enabled, active = 1""",
                      (section, f"{hour:02d}:{minute:02d}", int(bool(form.get("enabled")))))
     schedule_job()
     return redirect(f"{section} schedule saved.")
